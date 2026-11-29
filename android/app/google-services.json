@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "604525938662",
+    "project_id": "semaiku",
+    "storage_bucket": "semaiku.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:604525938662:android:6dd3691c334abdd3267827",
+        "android_client_info": {
+          "package_name": "com.example.semaiku"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCrOlmblRQ2hRN2KfMnWJj081m_LQIOymk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,6 +1,11 @@
-﻿import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/material.dart';
 
 import 'core/constants/app_colors.dart';
+import 'core/services/firebase/fcm_service.dart';
+import 'core/services/firebase/firebase_sync_service.dart';
 import 'screens/splash/splash_screen.dart';
 
 /// ============================================================================
@@ -17,8 +22,18 @@ import 'screens/splash/splash_screen.dart';
 ///     └── main_shell/ (MainShellScreen, tabs/, dialogs/, widgets/)
 /// ============================================================================
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final firebaseReady = await FirebaseSyncService.instance
+      .init()
+      .timeout(const Duration(seconds: 5), onTimeout: () => false);
+  if (firebaseReady) {
+    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  }
   runApp(const SemaiKuApp());
+  if (firebaseReady) {
+    unawaited(FcmService.instance.init());
+  }
 }
 
 class SemaiKuApp extends StatelessWidget {

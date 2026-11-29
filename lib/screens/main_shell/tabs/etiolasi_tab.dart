@@ -1828,167 +1828,79 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
             borderRadius: BorderRadius.circular(16),
             border: Border.all(color: AppColors.outlineLight),
           ),
-          child: Column(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Row(
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: AppColors.primaryContainer,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Icon(
-                      Icons.camera_rounded,
-                      color: AppColors.primary,
-                      size: 22,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: AppColors.primaryContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  Icons.camera_rounded,
+                  color: AppColors.primary,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Text(
-                          'Monitoring Visual Kamera',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.textPrimary,
+                        const Expanded(
+                          child: Text(
+                            'Monitoring Visual Kamera',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: AppColors.textPrimary,
+                            ),
                           ),
                         ),
-                        SizedBox(height: 2),
-                        Text(
-                          'Deteksi etiolasi fleksibel (1 tray, sebagian, atau close-up)',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: AppColors.textSecondary,
+                        const SizedBox(width: 8),
+                        // Status server minimalis (tanpa border), klik untuk hubungkan ulang
+                        InkWell(
+                          onTap: () => _autoDiscoverServer(showFeedback: true),
+                          onLongPress: _showServerConfigDialog,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 2,
+                            ),
+                            child: Text(
+                              _isDiscoveringServer
+                                  ? 'Menghubungkan...'
+                                  : _isServerOnline
+                                  ? 'Server Terhubung'
+                                  : 'Server Mati',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: _isServerOnline
+                                    ? const Color(0xFF16A34A)
+                                    : _isDiscoveringServer
+                                    ? const Color(0xFFCA8A04)
+                                    : const Color(0xFFDC2626),
+                              ),
+                            ),
                           ),
                         ),
                       ],
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-
-              // Live Auto-Discovery Server Status Pill
-              InkWell(
-                onTap: _showServerConfigDialog,
-                borderRadius: BorderRadius.circular(12),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _isServerOnline
-                        ? const Color(0xFFF0FDF4)
-                        : _isDiscoveringServer
-                        ? const Color(0xFFFEFCE8)
-                        : const Color(0xFFFEF2F2),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: _isServerOnline
-                          ? const Color(0xFF86EFAC)
-                          : _isDiscoveringServer
-                          ? const Color(0xFFFDE047)
-                          : const Color(0xFFFECACA),
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      // Status Dot / Spinner
-                      if (_isDiscoveringServer)
-                        const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Color(0xFFCA8A04),
-                          ),
-                        )
-                      else
-                        Container(
-                          width: 9,
-                          height: 9,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: _isServerOnline
-                                ? const Color(0xFF16A34A)
-                                : const Color(0xFFDC2626),
-                          ),
-                        ),
-                      const SizedBox(width: 8),
-
-                      // Text Info
-                      Expanded(
-                        child: Text(
-                          _isDiscoveringServer
-                              ? 'Mencari Server Laptop Otomatis...'
-                              : _isServerOnline
-                              ? 'Server Terhubung: ${displayServerInput(_serverBaseUrl)}'
-                              : 'Server Belum Aktif (${displayServerInput(_serverBaseUrl)})',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: _isServerOnline
-                                ? const Color(0xFF166534)
-                                : _isDiscoveringServer
-                                ? const Color(0xFF854D0E)
-                                : const Color(0xFF991B1B),
-                          ),
-                        ),
+                    const SizedBox(height: 3),
+                    const Text(
+                      'Deteksi etiolasi fleksibel (1 tray, sebagian, atau close-up)',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textSecondary,
                       ),
-
-                      // Action Button
-                      if (_isDiscoveringServer)
-                        const SizedBox()
-                      else if (_isServerOnline)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(),
-                              icon: const Icon(
-                                Icons.refresh_rounded,
-                                size: 16,
-                                color: Color(0xFF16A34A),
-                              ),
-                              tooltip: 'Pindai Ulang',
-                              onPressed: () =>
-                                  _autoDiscoverServer(showFeedback: true),
-                            ),
-                          ],
-                        )
-                      else
-                        InkWell(
-                          onTap: () => _autoDiscoverServer(showFeedback: true),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.radar_rounded,
-                                size: 14,
-                                color: Color(0xFFDC2626),
-                              ),
-                              SizedBox(width: 3),
-                              Text(
-                                'Cari Lagi',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: Color(0xFFDC2626),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ],

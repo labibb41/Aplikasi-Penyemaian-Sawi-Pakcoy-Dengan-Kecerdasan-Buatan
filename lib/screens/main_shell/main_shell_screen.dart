@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/constants/app_colors.dart';
+import '../../core/services/firebase/firebase_sync_service.dart';
 import '../../core/services/mqtt/mqtt_service.dart';
 import '../../core/utils/date_formatter.dart';
 import '../../core/utils/snackbar_utils.dart';
@@ -48,23 +49,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
 
 Future<void> _savePlants() async {
   final prefs = await SharedPreferences.getInstance();
-  final encoded = jsonEncode(_plants.map((p) => {
-    'id': p.id,
-    'name': p.name,
-    'suhuMin': p.suhuMin,
-    'suhuMax': p.suhuMax,
-    'durasiSiram': p.durasiSiram,
-    'autoAktif': p.autoAktif,
-    'jamSiram': p.jamSiram,
-    'masaGelap': p.masaGelap,
-    'masaTerang': p.masaTerang,
-    'tglMulai': p.tglMulai.toIso8601String(),
-    'faseAwal': p.faseAwal,
-    'jamMulai': p.jamMulai,
-    'jamSelesai': p.jamSelesai,
-    'jamMulaiH1': p.jamMulaiH1,
-    'jumlahLampu': p.jumlahLampu,
-  }).toList());
+  final encoded = jsonEncode(_plants.map((p) => p.toMap()).toList());
   await prefs.setString('saved_plants', encoded);
   if (_activePlantId != null) {
     await prefs.setInt('active_plant_id', _activePlantId!);
@@ -77,39 +62,52 @@ Future<void> _loadSavedPlants() async {
   final prefs = await SharedPreferences.getInstance();
   final raw = prefs.getString('saved_plants');
   final savedActiveId = prefs.getInt('active_plant_id');
-  if (raw == null) return;
 
-  final List decoded = jsonDecode(raw);
-  final now = DateTime.now();
-  final today = DateTime(now.year, now.month, now.day);
-
-  setState(() {
-    _plants.clear();
-    for (final item in decoded) {
-      final start = DateTime.parse(item['tglMulai']);
-      final startDay = DateTime(start.year, start.month, start.day);
-      final hariKe = (today.difference(startDay).inDays + 1).clamp(1, 999);
-      _plants.add(PlantProfile(
-        id: item['id'],
-        name: item['name'],
-        suhuMin: (item['suhuMin'] as num).toDouble(),
-        suhuMax: (item['suhuMax'] as num).toDouble(),
-        durasiSiram: item['durasiSiram'],
-        autoAktif: item['autoAktif'],
-        jamSiram: List<String>.from(item['jamSiram']),
-        masaGelap: item['masaGelap'],
-        masaTerang: item['masaTerang'],
-        tglMulai: start,
-        hariKe: hariKe,
-        faseAwal: item['faseAwal'],
-        jamMulai: item['jamMulai'],
-        jamSelesai: item['jamSelesai'],
-        jamMulaiH1: item['jamMulaiH1'],
-        jumlahLampu: item['jumlahLampu'],
-      ));
+  if (raw != null) {
+    final List decoded = jsonDecode(raw);
+    if (mounted) {
+      setState(() {
+        _plants
+          ..clear()
+          ..addAll(decoded.map((item) => PlantProfile.fromMap(
+                Map<String, dynamic>.from(item as Map),
+              )));
+        _activePlantId = savedActiveId;
+      });
     }
-    _activePlantId = savedActiveId;
-  });
+  }
+
+  // Sinkronisasi dari Cloud Firestore jika Firebase sudah siap.
+  final fb = FirebaseSyncService.instance;
+  if (!fb.isReady) return;
+
+  try {
+    final remotePlants = await fb.fetchPlants();
+    final remoteActiveId = await fb.fetchActivePlantId();
+
+    if (remotePlants.isNotEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _plants
+          ..clear()
+          ..addAll(remotePlants);
+        if (remoteActiveId != null) {
+          _activePlantId = remoteActiveId;
+        }
+      });
+      await _savePlants();
+    } else if (_plants.isNotEmpty) {
+      // Migrasi awal: unggah profil lokal ke Firestore bila cloud masih kosong.
+      for (final p in _plants) {
+        await fb.upsertPlant(p);
+      }
+      if (_activePlantId != null) {
+        await fb.setActivePlantId(_activePlantId);
+      }
+    }
+  } catch (e) {
+    debugPrint('[Firebase] Gagal sinkronisasi awal tanaman: $e');
+  }
 } 
 
   // MQTT State
@@ -478,6 +476,7 @@ void initState() {
 
     final modeStr = newMode == ControlMode.auto ? 'auto' : 'manual';
     final sent = MqttService.instance.setMode(modeStr);
+    FirebaseSyncService.instance.setMode(modeStr);
 
     _showSnack(
       newMode == ControlMode.auto
@@ -499,6 +498,7 @@ void initState() {
       }
     });
     _savePlants();
+    FirebaseSyncService.instance.setActivePlantId(null);
     _showSnack('Tanaman dinonaktifkan. Pilih tanaman untuk mode AUTO.');
   }
 
@@ -513,6 +513,7 @@ void initState() {
       }
     });
     _savePlants();
+    FirebaseSyncService.instance.setActivePlantId(id);
     final p = _activePlant;
     if (p != null) {
       final lampsCount = p.jumlahLampu.startsWith('2') ? 2 : 1;
@@ -547,6 +548,10 @@ void initState() {
       }
     });
     _savePlants();
+    FirebaseSyncService.instance.deletePlant(id);
+    if (_activePlantId == null) {
+      FirebaseSyncService.instance.setActivePlantId(null);
+    }
     _showSnack('Profil "${target.name}" dihapus');
   }
 
@@ -567,6 +572,7 @@ void initState() {
       }
     });
     _savePlants();
+    FirebaseSyncService.instance.upsertPlant(result);
 
     if (existing != null && _activePlantId == result.id) {
       final lampsCount = result.jumlahLampu.startsWith('2') ? 2 : 1;
