@@ -36,6 +36,77 @@ function parsePayload(raw) {
   }
 }
 
+function formatAlertNotification(payload) {
+  if (payload.title && (payload.message || payload.body)) {
+    return {
+      title: String(payload.title),
+      message: String(payload.message || payload.body),
+    };
+  }
+
+  const type = String(payload.type || '').toLowerCase();
+  const temp = payload.temperature != null ? `${payload.temperature}°C` : null;
+  const hum = payload.humidity != null ? `${payload.humidity}%` : null;
+  const soil =
+    payload.soil_moisture != null ? `${payload.soil_moisture}%` : null;
+
+  const sensorParts = [];
+  if (temp) sensorParts.push(`Suhu: ${temp}`);
+  if (hum) sensorParts.push(`Lembab: ${hum}`);
+  if (soil) sensorParts.push(`Tanah: ${soil}`);
+  const sensorInfo = sensorParts.length > 0 ? ` (${sensorParts.join(', ')})` : '';
+
+  const templates = {
+    fuzzy_fan_on: [
+      'Fuzzy Logic: Kipas Menyala',
+      `Kipas aktif mendinginkan inkubator.${sensorInfo}`,
+    ],
+    fuzzy_fan_off: [
+      'Fuzzy Logic: Kipas Mati',
+      `Kipas dimatikan karena suhu sudah normal.${sensorInfo}`,
+    ],
+    fuzzy_sprayer_on: [
+      'Fuzzy Logic: Sprayer Menyala',
+      `Penyiraman otomatis aktif.${sensorInfo}`,
+    ],
+    fuzzy_sprayer_off: [
+      'Fuzzy Logic: Sprayer Mati',
+      `Penyiraman otomatis selesai.${sensorInfo}`,
+    ],
+    schedule_sprayer_on: [
+      'Jadwal: Sprayer Menyala',
+      `Penyiraman terjadwal dimulai.${sensorInfo}`,
+    ],
+    schedule_sprayer_off: [
+      'Jadwal: Sprayer Mati',
+      `Penyiraman terjadwal selesai.${sensorInfo}`,
+    ],
+  };
+
+  if (templates[type]) {
+    return { title: templates[type][0], message: templates[type][1] };
+  }
+
+  if (payload.message || payload.body) {
+    return {
+      title: 'Peringatan Inkubator',
+      message: String(payload.message || payload.body),
+    };
+  }
+
+  if (type) {
+    return {
+      title: `Info Inkubator (${type.replace(/_/g, ' ')})`,
+      message: sensorInfo ? sensorInfo.trim().slice(1, -1) : 'Status inkubator diperbarui.',
+    };
+  }
+
+  return {
+    title: 'Peringatan Inkubator',
+    message: String(payload.raw || 'Ada pembaruan dari inkubator.'),
+  };
+}
+
 async function sendFcmAndLog(db, alertType, title, body) {
   const msg = {
     notification: { title, body },
@@ -82,10 +153,7 @@ module.exports = async (req, res) => {
       body.payload !== undefined ? parsePayload(body.payload) : body;
 
     if (topic.endsWith('/alert')) {
-      const title = String(payload.title || 'Peringatan Inkubator');
-      const message = String(
-        payload.message || payload.body || payload.raw || JSON.stringify(payload)
-      );
+      const { title, message } = formatAlertNotification(payload);
       await sendFcmAndLog(db, 'mqtt_alert', title, message);
       return res.status(200).json({ ok: true, handled: 'alert' });
     }
