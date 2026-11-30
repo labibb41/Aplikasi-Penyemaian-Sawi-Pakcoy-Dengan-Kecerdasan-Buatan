@@ -1,20 +1,9 @@
-const admin = require('firebase-admin');
-
-const INCUBATOR_ID = 'inkubator_1';
-
-function getFirebaseApp() {
-  if (admin.apps.length > 0) {
-    return admin.app();
-  }
-  const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) {
-    throw new Error('Environment variable FIREBASE_SERVICE_ACCOUNT belum diatur.');
-  }
-  const serviceAccount = JSON.parse(raw);
-  return admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
-  });
-}
+const {
+  admin,
+  INCUBATOR_ID,
+  getFirebaseApp,
+  sendFcmAndLog,
+} = require('../lib/firebase');
 
 function parseBool(val) {
   if (val === null || val === undefined) return null;
@@ -81,6 +70,16 @@ function formatAlertNotification(payload) {
       'Jadwal: Sprayer Mati',
       `Penyiraman terjadwal selesai.${sensorInfo}`,
     ],
+    lamp_on: ['Lampu Menyala', `Lampu grow light dinyalakan.${sensorInfo}`],
+    lamp_off: ['Lampu Mati', `Lampu grow light dimatikan.${sensorInfo}`],
+    lamp1_on: ['Lampu 1 Menyala', `Lampu utama (Lampu 1) dinyalakan.${sensorInfo}`],
+    lamp1_off: ['Lampu 1 Mati', `Lampu utama (Lampu 1) dimatikan.${sensorInfo}`],
+    lamp2_on: ['Lampu 2 Menyala', `Lampu booster (Lampu 2) dinyalakan.${sensorInfo}`],
+    lamp2_off: ['Lampu 2 Mati', `Lampu booster (Lampu 2) dimatikan.${sensorInfo}`],
+    sprayer_on: ['Sprayer Menyala', `Sprayer penyiraman dinyalakan.${sensorInfo}`],
+    sprayer_off: ['Sprayer Mati', `Sprayer penyiraman dimatikan.${sensorInfo}`],
+    fan_on: ['Kipas Menyala', `Kipas inkubator dinyalakan.${sensorInfo}`],
+    fan_off: ['Kipas Mati', `Kipas inkubator dimatikan.${sensorInfo}`],
   };
 
   if (templates[type]) {
@@ -105,29 +104,6 @@ function formatAlertNotification(payload) {
     title: 'Peringatan Inkubator',
     message: String(payload.raw || 'Ada pembaruan dari inkubator.'),
   };
-}
-
-async function sendFcmAndLog(db, alertType, title, body) {
-  const msg = {
-    notification: { title, body },
-    data: { type: alertType, title, body },
-    topic: INCUBATOR_ID,
-    android: { priority: 'high' },
-  };
-
-  await admin.messaging().send(msg);
-
-  await db
-    .collection('incubators')
-    .doc(INCUBATOR_ID)
-    .collection('alerts')
-    .add({
-      type: alertType,
-      title,
-      body,
-      isRead: false,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
 }
 
 module.exports = async (req, res) => {
@@ -184,6 +160,10 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ok: true, handled: 'status' });
     }
 
+    if (topic.endsWith('/command')) {
+      return res.status(200).json({ ok: true, skipped: 'command' });
+    }
+
     // Default: perlakukan sebagai telemetry dan cek perubahan relay.
     const relayMap =
       payload.relay && typeof payload.relay === 'object' ? payload.relay : payload;
@@ -191,6 +171,7 @@ module.exports = async (req, res) => {
     const currentRelays = {
       fan: parseBool(relayMap.fan),
       sprayer: parseBool(relayMap.sprayer),
+      lamp: parseBool(relayMap.lamp),
       lamp1: parseBool(relayMap.lamp1),
       lamp2: parseBool(relayMap.lamp2),
     };
@@ -198,10 +179,15 @@ module.exports = async (req, res) => {
     const docRef = db.collection('incubators').doc(INCUBATOR_ID);
     const snap = await docRef.get();
     const prevRelays = snap.data()?.lastRelays || {};
+    const modePrefix =
+      String(payload.mode || '').toLowerCase() === 'manual'
+        ? 'Manual'
+        : 'Fuzzy Logic';
 
     const labels = {
       fan: ['Kipas', 'kipas'],
       sprayer: ['Sprayer', 'sprayer'],
+      lamp: ['Lampu', 'lampu'],
       lamp1: ['Lampu 1', 'lampu 1'],
       lamp2: ['Lampu 2', 'lampu 2'],
     };
@@ -222,7 +208,7 @@ module.exports = async (req, res) => {
         await sendFcmAndLog(
           db,
           'actuator_change',
-          `${cap} ${statusTxt}`,
+          `${modePrefix}: ${cap} ${statusTxt}`,
           `Status ${low} pada ${INCUBATOR_ID} berubah menjadi ${statusTxt.toLowerCase()}.`
         );
       }
