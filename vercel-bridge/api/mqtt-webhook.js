@@ -218,7 +218,12 @@ module.exports = async (req, res) => {
 
     const docRef = db.collection('incubators').doc(INCUBATOR_ID);
     const snap = await docRef.get();
-    const prevRelays = snap.data()?.lastRelays || {};
+    const docData = snap.data() || {};
+    const prevRelays = docData.lastRelays || {};
+    const nowMs = Date.now();
+    const lastSeenMs = docData.lastSeenAtMs || 0;
+    const shouldRefreshOnline =
+      docData.isOnline !== true || nowMs - lastSeenMs > 5 * 60 * 1000;
     const modePrefix =
       String(payload.mode || '').toLowerCase() === 'manual'
         ? 'Manual'
@@ -255,8 +260,17 @@ module.exports = async (req, res) => {
       }
     }
 
+    const docUpdate = {};
     if (relaysChanged && Object.keys(updates).length > 0) {
-      await docRef.set({ lastRelays: updates }, { merge: true });
+      docUpdate.lastRelays = updates;
+    }
+    if (shouldRefreshOnline) {
+      docUpdate.isOnline = true;
+      docUpdate.lastSeenAtMs = nowMs;
+      docUpdate.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+    }
+    if (Object.keys(docUpdate).length > 0) {
+      await docRef.set(docUpdate, { merge: true });
     }
 
     return res.status(200).json({ ok: true, handled: 'telemetry' });

@@ -28,7 +28,9 @@ module.exports = async (req, res) => {
     const incSnap = await incRef.get();
     const incData = incSnap.data() || {};
 
-    const isOnline = incData.isOnline === true;
+    const lastSeenMs = Number(incData.lastSeenAtMs || 0);
+    const seenRecently = lastSeenMs > 0 && Date.now() - lastSeenMs <= 10 * 60 * 1000;
+    const isOnline = incData.isOnline === true && (lastSeenMs === 0 || seenRecently);
     const espText = isOnline ? 'Terhubung' : 'Tidak Terhubung';
     const activePlantId = incData.activePlantId;
 
