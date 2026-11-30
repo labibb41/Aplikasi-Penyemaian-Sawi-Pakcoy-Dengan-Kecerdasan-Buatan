@@ -16,12 +16,19 @@ function getFirebaseApp() {
   });
 }
 
-async function sendFcmAndLog(db, alertType, title, body) {
+async function sendFcmAndLog(db, alertType, title, body, tag) {
+  const notifTag = tag || alertType;
   const msg = {
     notification: { title, body },
-    data: { type: alertType, title, body },
+    data: { type: alertType, title, body, tag: notifTag },
     topic: INCUBATOR_ID,
-    android: { priority: 'high' },
+    android: {
+      priority: 'high',
+      collapseKey: notifTag,
+      notification: {
+        tag: notifTag,
+      },
+    },
   };
 
   await admin.messaging().send(msg);

@@ -80,16 +80,29 @@ function formatAlertNotification(payload) {
     sprayer_off: ['Sprayer Mati', `Sprayer penyiraman dimatikan.${sensorInfo}`],
     fan_on: ['Kipas Menyala', `Kipas inkubator dinyalakan.${sensorInfo}`],
     fan_off: ['Kipas Mati', `Kipas inkubator dimatikan.${sensorInfo}`],
+    temp_high: [
+      'Peringatan: Suhu Tinggi',
+      `Suhu inkubator melebihi batas optimal.${sensorInfo}`,
+    ],
+    temp_low: [
+      'Peringatan: Suhu Rendah',
+      `Suhu inkubator di bawah batas optimal.${sensorInfo}`,
+    ],
   };
 
   if (templates[type]) {
-    return { title: templates[type][0], message: templates[type][1] };
+    return {
+      title: templates[type][0],
+      message: templates[type][1],
+      tag: resolveAlertTag(type),
+    };
   }
 
   if (payload.message || payload.body) {
     return {
       title: 'Peringatan Inkubator',
       message: String(payload.message || payload.body),
+      tag: resolveAlertTag(type || 'general'),
     };
   }
 
@@ -97,13 +110,25 @@ function formatAlertNotification(payload) {
     return {
       title: `Info Inkubator (${type.replace(/_/g, ' ')})`,
       message: sensorInfo ? sensorInfo.trim().slice(1, -1) : 'Status inkubator diperbarui.',
+      tag: resolveAlertTag(type),
     };
   }
 
   return {
     title: 'Peringatan Inkubator',
     message: String(payload.raw || 'Ada pembaruan dari inkubator.'),
+    tag: 'general',
   };
+}
+
+function resolveAlertTag(type) {
+  if (type.includes('fan')) return 'fan';
+  if (type.includes('sprayer')) return 'sprayer';
+  if (type.includes('lamp1')) return 'lamp1';
+  if (type.includes('lamp2')) return 'lamp2';
+  if (type.includes('lamp')) return 'lamp';
+  if (type.includes('temp')) return 'temp_alert';
+  return type || 'general';
 }
 
 module.exports = async (req, res) => {
@@ -129,8 +154,23 @@ module.exports = async (req, res) => {
       body.payload !== undefined ? parsePayload(body.payload) : body;
 
     if (topic.endsWith('/alert')) {
-      const { title, message } = formatAlertNotification(payload);
-      await sendFcmAndLog(db, 'mqtt_alert', title, message);
+      const { title, message, tag } = formatAlertNotification(payload);
+      const alertTypeKey = String(payload.type || tag || 'alert').toLowerCase();
+
+      // Cooldown 2 menit untuk alert berulang (misal temp_high) agar tidak spam.
+      const docRef = db.collection('incubators').doc(INCUBATOR_ID);
+      const snap = await docRef.get();
+      const lastAlertMs = snap.data()?.lastAlertAt?.[alertTypeKey] || 0;
+      const nowMs = Date.now();
+      if (nowMs - lastAlertMs < 2 * 60 * 1000) {
+        return res.status(200).json({ ok: true, skipped: 'alert_cooldown' });
+      }
+
+      await docRef.set(
+        { lastAlertAt: { [alertTypeKey]: nowMs } },
+        { merge: true }
+      );
+      await sendFcmAndLog(db, 'mqtt_alert', title, message, tag);
       return res.status(200).json({ ok: true, handled: 'alert' });
     }
 
@@ -209,7 +249,8 @@ module.exports = async (req, res) => {
           db,
           'actuator_change',
           `${modePrefix}: ${cap} ${statusTxt}`,
-          `Status ${low} pada ${INCUBATOR_ID} berubah menjadi ${statusTxt.toLowerCase()}.`
+          `Status ${low} pada ${INCUBATOR_ID} berubah menjadi ${statusTxt.toLowerCase()}.`,
+          key
         );
       }
     }
