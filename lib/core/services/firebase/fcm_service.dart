@@ -59,8 +59,11 @@ class FcmService {
         final body =
             message.notification?.body ?? message.data['body']?.toString();
         if (title != null && body != null) {
+          final tag = message.data['tag']?.toString() ??
+              message.data['type']?.toString() ??
+              title;
           NotificationService.instance.show(
-            id: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            id: _notificationIdForTag(tag),
             title: title,
             body: body,
           );
@@ -82,6 +85,22 @@ class FcmService {
       'subscribedIncubators': [FirebaseSyncService.defaultIncubatorId],
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
+  }
+
+  int _notificationIdForTag(String tag) {
+    switch (tag) {
+      case 'fan':
+        return 1;
+      case 'sprayer':
+        return 2;
+      case 'lamp1':
+      case 'lamp':
+        return 3;
+      case 'lamp2':
+        return 4;
+      default:
+        return tag.hashCode & 0x7FFFFFFF;
+    }
   }
 
   void dispose() {

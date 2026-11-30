@@ -1892,14 +1892,6 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 3),
-                    const Text(
-                      'Deteksi etiolasi fleksibel (1 tray, sebagian, atau close-up)',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
                   ],
                 ),
               ),

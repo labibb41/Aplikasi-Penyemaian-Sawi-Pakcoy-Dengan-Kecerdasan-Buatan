@@ -773,7 +773,7 @@ void initState() {
   @override
   Widget build(BuildContext context) {
     const subtitles = [
-      'Kontrol & Kondisi IoT',
+      'Kontrol & Kondisi IoT Penyemaian',
       'Konfigurasi Tanaman',
       'Monitoring Kamera Bibit',
     ];

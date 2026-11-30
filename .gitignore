@@ -46,3 +46,7 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Firebase Admin SDK secrets
+*firebase-adminsdk*.json
+bridge/service-account.json
