@@ -141,4 +141,14 @@ class FirebaseSyncService {
       'createdAt': FieldValue.serverTimestamp(),
     });
   }
+
+  /// Stream hasil deteksi etiolasi Sisi Atas terbaru (auto-capture Raspi terjadwal).
+  Stream<Map<String, dynamic>?> watchLatestTopEtiolasi() {
+    if (!isReady) return const Stream.empty();
+    return _incubatorDoc
+        .collection('etiolasi_latest')
+        .doc('top')
+        .snapshots()
+        .map((doc) => doc.data());
+  }
 }

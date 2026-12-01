@@ -1,5 +1,7 @@
 import os
 import base64
+from datetime import datetime
+import time
 import warnings
 warnings.filterwarnings("ignore")
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
@@ -8,12 +10,28 @@ import cv2
 import numpy as np
 import socket
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from PIL import Image
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 import tensorflow as tf
 from ultralytics import YOLO
+
+try:
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+except ImportError:
+    firebase_admin = None
+    credentials = None
+    firestore = None
+
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:
+    mqtt = None
 
 # ─────────────────────────────────────────────────────────────
 #  UDP AUTO-DISCOVERY BEACON (DETEKSI OTOMATIS OLEH HP)
@@ -284,7 +302,7 @@ def _run_top_inference(contents: bytes) -> dict:
     h, w = img_bgr.shape[:2]
 
     # ── 1. INFERENSI YOLO ──
-    yolo_results = yolo_model(img_bgr, conf=0.15, iou=0.45, verbose=False)[0]
+    yolo_results = yolo_model(img_bgr, conf=0.40, iou=0.45, verbose=False)[0]
     boxes = yolo_results.boxes
 
     detections = []
@@ -300,9 +318,9 @@ def _run_top_inference(contents: bytes) -> dict:
     bibit_dets = [d for d in detections if d[5] == 0]
     kotak_dets = [d for d in detections if d[5] == 1]
 
-    # Jika ada deteksi tapi tidak ada label 0 terpisah
-    if detections and not bibit_dets:
-        bibit_dets = detections
+    # Jika terdeteksi tray (>= 2 kotak) tapi label bibit terpisah belum terbaca, gunakan deteksi kotak
+    if len(kotak_dets) >= 2 and not bibit_dets:
+        bibit_dets = kotak_dets
 
     # Saring box bibit kanopi daun (hilangkan duplikasi tumpang tindih)
     if bibit_dets:
@@ -518,7 +536,7 @@ def _run_side_inference(contents: bytes, tray_width_cm: float) -> dict:
     h_img, w_img = img_bgr.shape[:2]
 
     # Inferensi YOLO Samping
-    results_yolo = yolo_samping_model(img_bgr, conf=0.25, imgsz=640, verbose=False)[0]
+    results_yolo = yolo_samping_model(img_bgr, conf=0.45, imgsz=640, verbose=False)[0]
     boxes = results_yolo.boxes
     masks = results_yolo.masks
 
@@ -743,6 +761,312 @@ async def predict_side_view(file: UploadFile = File(...), tray_width_cm: float =
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+def _fetch_raspi_image(raspi_url: str) -> bytes:
+    """Ambil gambar JPEG dari Raspberry Pi Capture Node via HTTP."""
+    parsed = urllib.parse.urlparse(raspi_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="raspi_url tidak valid (harus diawali http:// atau https://)")
+    req = urllib.request.Request(raspi_url, headers={"User-Agent": "SemaiKuServer/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status != 200:
+                raise HTTPException(status_code=502, detail=f"Raspberry Pi mengembalikan status HTTP {resp.status}")
+            data = resp.read()
+            if not data:
+                raise HTTPException(status_code=502, detail="Gambar dari Raspberry Pi kosong")
+            return data
+    except HTTPException:
+        raise
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal terhubung ke Raspberry Pi ({raspi_url}): {exc.reason}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal mengambil gambar dari Raspberry Pi: {exc}")
+
+
+def _probe_raspi_health(base_url: str, timeout: float = 0.7) -> str | None:
+    """Cek apakah host menjalankan SemaiKu Raspi Capture Node pada port 5000."""
+    import json as _json
+    url = f"{base_url.rstrip('/')}/health"
+    req = urllib.request.Request(url, headers={"User-Agent": "SemaiKuServer/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            payload = _json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(payload, dict) and payload.get("status") == "ok" and "device" in payload:
+                return f"{base_url.rstrip('/')}/capture"
+    except Exception:
+        return None
+    return None
+
+
+def _discover_local_raspi_url() -> str | None:
+    """Cari otomatis Raspi Capture Node (port 5000) di mDNS dan subnet lokal laptop."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # 1. Cek mDNS & IP terakhir yang diketahui
+    for candidate in ("http://RaspberryPi4.local:5000", "http://raspberrypi.local:5000", "http://10.34.204.168:5000"):
+        found = _probe_raspi_health(candidate, timeout=1.0)
+        if found:
+            return found
+
+    # 2. Kumpulkan prefix subnet IPv4 laptop
+    prefixes: set[str] = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+        parts = local_ip.split(".")
+        if len(parts) == 4:
+            prefixes.add(".".join(parts[:3]))
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127."):
+                parts = ip.split(".")
+                if len(parts) == 4:
+                    prefixes.add(".".join(parts[:3]))
+    except Exception:
+        pass
+
+    targets = [f"http://{p}.{i}:5000" for p in prefixes for i in range(1, 255)]
+    if not targets:
+        return None
+
+    with ThreadPoolExecutor(max_workers=48) as pool:
+        futures = [pool.submit(_probe_raspi_health, t, 0.55) for t in targets]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res:
+                return res
+    return None
+
+
+def _fetch_raspi_image_smart(raspi_url: str | None) -> bytes:
+    """Ambil JPEG dari Raspi; jika mode 'auto' gagal, cari otomatis IP Raspi di jaringan lokal."""
+    global _RASPI_CAPTURE_URL
+    raw = (raspi_url or "").strip()
+    if raw and raw.lower() != "auto":
+        return _fetch_raspi_image(raw)
+
+    try:
+        return _fetch_raspi_image(_RASPI_CAPTURE_URL)
+    except HTTPException:
+        print(f"🔍 [Raspi] Gagal akses {_RASPI_CAPTURE_URL}, mencari otomatis Raspi di jaringan lokal...")
+        discovered = _discover_local_raspi_url()
+        if discovered:
+            _RASPI_CAPTURE_URL = discovered
+            print(f"✅ [Raspi] Ditemukan otomatis -> {_RASPI_CAPTURE_URL}")
+            return _fetch_raspi_image(discovered)
+        raise
+
+
+@app.get("/api/raspi/capture")
+async def capture_from_raspi(raspi_url: str = "auto"):
+    """Ambil frame JPEG langsung dari Raspberry Pi Capture Node untuk preview di aplikasi."""
+    contents = await run_in_threadpool(_fetch_raspi_image_smart, raspi_url)
+    return Response(content=contents, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+# ─────────────────────────────────────────────────────────────
+#  SCHEDULER OTOMATIS (08:00, 12:00, 15:00) + FIRESTORE SYNC
+# ─────────────────────────────────────────────────────────────
+_RASPI_CAPTURE_URL = os.environ.get("RASPI_CAPTURE_URL", "http://10.34.204.168:5000/capture").strip()
+_ETIOLASI_SCHEDULE_HOURS = [
+    int(h.strip())
+    for h in os.environ.get("ETIOLASI_SCHEDULE_HOURS", "8,12,15").split(",")
+    if h.strip().isdigit()
+]
+_INCUBATOR_ID = os.environ.get("INCUBATOR_ID", "inkubator_1").strip()
+_firestore_db = None
+_firestore_lock = threading.Lock()
+_scheduler_started = False
+
+
+def _find_service_account_path() -> str | None:
+    server_dir = os.path.dirname(os.path.abspath(__file__))
+    root_dir = os.path.dirname(server_dir)
+    candidates = [
+        os.environ.get("FIREBASE_SERVICE_ACCOUNT", "").strip(),
+        os.path.join(root_dir, "semaiku-firebase-adminsdk-fbsvc-17f6f4f391.json"),
+        os.path.join(root_dir, "bridge", "service-account.json"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _get_firestore_db():
+    global _firestore_db
+    if _firestore_db is not None:
+        return _firestore_db
+    if firebase_admin is None:
+        print("[Firestore] firebase-admin belum terinstal. Lewati sinkronisasi Firestore.")
+        return None
+    with _firestore_lock:
+        if _firestore_db is not None:
+            return _firestore_db
+        sa_path = _find_service_account_path()
+        if not sa_path:
+            print("[Firestore] File service account Firebase tidak ditemukan.")
+            return None
+        if not firebase_admin._apps:
+            cred = credentials.Certificate(sa_path)
+            firebase_admin.initialize_app(cred)
+        _firestore_db = firestore.client()
+        print(f"🔥 [Firestore] Terhubung menggunakan {os.path.basename(sa_path)}")
+        return _firestore_db
+
+
+def _fit_base64_for_firestore(b64_str: str | None, max_chars: int = 750_000) -> str | None:
+    """Pastikan base64 JPEG aman di bawah batas 1 MB dokumen Firestore."""
+    if not b64_str or len(b64_str) <= max_chars:
+        return b64_str
+    try:
+        raw = base64.b64decode(b64_str)
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return b64_str[:max_chars]
+        h, w = img.shape[:2]
+        if w > 960:
+            scale = 960.0 / w
+            img = cv2.resize(img, (960, int(h * scale)), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        if ok:
+            return base64.b64encode(buf.tobytes()).decode("ascii")
+    except Exception:
+        pass
+    return b64_str
+
+
+def _save_top_result_to_firestore(result: dict, source: str, schedule_slot: str | None = None) -> bool:
+    db = _get_firestore_db()
+    if db is None:
+        return False
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    payload = {
+        "source": source,
+        "schedule_slot": schedule_slot,
+        "captured_at": now_iso,
+        "status_keseluruhan": result.get("status_keseluruhan", "Normal"),
+        "framing_type": result.get("framing_type", "Fleksibel"),
+        "total_kotak": result.get("total_kotak", 0),
+        "biji_terdeteksi": result.get("biji_terdeteksi", 0),
+        "kotak_kosong": result.get("kotak_kosong", 0),
+        "daya_kecambah": result.get("daya_kecambah", 0.0),
+        "normal": result.get("normal", 0),
+        "persentase_normal": result.get("persentase_normal", 0.0),
+        "etiolasi_ringan": result.get("etiolasi_ringan", 0),
+        "etiolasi_berat": result.get("etiolasi_berat", 0),
+        "rekomendasi": result.get("rekomendasi", ""),
+        "annotated_image": _fit_base64_for_firestore(result.get("annotated_image")),
+        "updatedAt": firestore.SERVER_TIMESTAMP,
+    }
+    inc_ref = db.collection("incubators").document(_INCUBATOR_ID)
+    inc_ref.collection("etiolasi_latest").document("top").set(payload)
+    inc_ref.collection("etiolasi_history").add(payload)
+    print(f"✅ [Firestore] Hasil etiolasi sisi atas ({schedule_slot or source}) tersimpan.")
+    return True
+
+
+def _run_scheduled_top_capture(schedule_slot: str | None = None) -> dict:
+    contents = _fetch_raspi_image_smart("auto")
+    result = _run_top_inference(contents)
+    _save_top_result_to_firestore(result, source="raspi_schedule", schedule_slot=schedule_slot)
+    return result
+
+
+def _scheduler_loop() -> None:
+    ran_slots: set[str] = set()
+    print(f"⏰ [Scheduler] Auto-capture Sisi Atas aktif untuk jam: {_ETIOLASI_SCHEDULE_HOURS} WIB ({_RASPI_CAPTURE_URL})")
+    while True:
+        try:
+            now = datetime.now()
+            slot_key = f"{now.strftime('%Y-%m-%d')}_{now.hour:02d}"
+            if now.hour in _ETIOLASI_SCHEDULE_HOURS and now.minute == 0 and slot_key not in ran_slots:
+                ran_slots.add(slot_key)
+                slot_label = f"{now.hour:02d}:00"
+                print(f"📷 [Scheduler] Menjalankan auto-capture Sisi Atas jadwal {slot_label}...")
+                try:
+                    _run_scheduled_top_capture(schedule_slot=slot_label)
+                except Exception as exc:
+                    print(f"[Scheduler] Gagal auto-capture {slot_label}: {exc}")
+        except Exception as exc:
+            print(f"[Scheduler] Loop error: {exc}")
+        time.sleep(20)
+
+
+def _start_raspi_mqtt_subscriber() -> None:
+    if mqtt is None:
+        print("[MQTT] paho-mqtt belum terinstal. Lewati subscriber raspi_url.")
+        return
+
+    def _on_connect(client, _userdata, _flags, rc):
+        if rc == 0:
+            client.subscribe("semaiku/config/raspi_url", qos=1)
+            print("📡 [MQTT] Mendengarkan update URL Raspi di topik 'semaiku/config/raspi_url'")
+        else:
+            print(f"[MQTT] Gagal terhubung (raspi_url subscriber), rc={rc}")
+
+    def _on_message(_client, _userdata, msg):
+        global _RASPI_CAPTURE_URL
+        new_url = msg.payload.decode("utf-8", errors="ignore").strip()
+        if new_url.startswith(("http://", "https://")) and new_url != _RASPI_CAPTURE_URL:
+            _RASPI_CAPTURE_URL = new_url
+            print(f"🌐 [MQTT] URL Kamera Raspi diperbarui otomatis -> {_RASPI_CAPTURE_URL}")
+
+    try:
+        client = mqtt.Client(client_id="semaiku_api_raspi_sub", protocol=mqtt.MQTTv311)
+        client.tls_set()
+        client.username_pw_set("Semaiku", "semaiku123")
+        client.on_connect = _on_connect
+        client.on_message = _on_message
+        client.connect_async("z101725a.ala.asia-southeast1.emqxsl.com", 8883, keepalive=60)
+        client.loop_start()
+    except Exception as exc:
+        print(f"[MQTT] Gagal memulai subscriber raspi_url: {exc}")
+
+
+@app.on_event("startup")
+def _start_etiolasi_scheduler() -> None:
+    global _scheduler_started
+    if _scheduler_started:
+        return
+    _scheduler_started = True
+    _start_raspi_mqtt_subscriber()
+    threading.Thread(target=_scheduler_loop, daemon=True).start()
+
+
+@app.post("/api/etiolasi/run-scheduled-now")
+async def trigger_scheduled_top_now():
+    """Picu capture Sisi Atas dari Raspi -> AI -> simpan ke Firestore secara manual untuk pengujian."""
+    result = await run_in_threadpool(_run_scheduled_top_capture, "manual_test")
+    return {"status": "ok", "saved_to_firestore": _firestore_db is not None, "result": result}
+
+
+@app.api_route("/api/predict/top/from-raspi", methods=["GET", "POST"])
+async def predict_top_from_raspi(raspi_url: str = "auto"):
+    """Ambil gambar dari Raspberry Pi lalu jalankan deteksi etiolasi Sisi Atas."""
+    contents = await run_in_threadpool(_fetch_raspi_image_smart, raspi_url)
+    return await run_in_threadpool(_run_top_inference, contents)
+
+
+@app.api_route("/api/predict/side/from-raspi", methods=["GET", "POST"])
+@app.api_route("/api/predict/samping/from-raspi", methods=["GET", "POST"])
+async def predict_side_from_raspi(raspi_url: str = "auto", tray_width_cm: float = 66.0):
+    """Ambil gambar dari Raspberry Pi lalu jalankan deteksi etiolasi Sisi Samping."""
+    if yolo_samping_model is None:
+        raise HTTPException(status_code=503, detail="Model sisi samping belum tersedia di server")
+    contents = await run_in_threadpool(_fetch_raspi_image_smart, raspi_url)
+    return await run_in_threadpool(_run_side_inference, contents, tray_width_cm)
+
 
 if __name__ == "__main__":
     import uvicorn

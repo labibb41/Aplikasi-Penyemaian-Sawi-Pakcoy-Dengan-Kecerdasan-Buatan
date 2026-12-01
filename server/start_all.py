@@ -8,17 +8,20 @@ Launcher terpadu:
      retain=True, qos=1) agar aplikasi Flutter menerimanya secara otomatis.
 
 Jalankan dengan:
-    python start_all.py
+    
 
 Tekan Ctrl+C untuk berhenti dengan bersih.
 """
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 # ── Pastikan paho-mqtt terinstal ────────────────────────────────────────────
 try:
@@ -38,11 +41,15 @@ MQTT_PASS = "semaiku123"
 MQTT_TOPIC_SERVER_URL = "semaiku/config/server_url"
 
 CLOUDFLARED_EXE = r"D:\cloudflared\cloudflared.exe"
+# Static domain ngrok Anda (bisa dioverride lewat env var NGROK_DOMAIN)
+NGROK_DOMAIN = os.environ.get(
+    "NGROK_DOMAIN", "visibly-happier-amusing.ngrok-free.dev"
+).strip()
 UVICORN_CMD = [sys.executable, "-m", "uvicorn", "api_server:app",
                "--host", "0.0.0.0", "--port", "8000"]
 
-# Regex untuk URL trycloudflare
-_CF_URL_RE = re.compile(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com')
+# Regex untuk URL trycloudflare (abaikan endpoint API internal api.trycloudflare.com)
+_CF_URL_RE = re.compile(r'https://(?!api\.)[a-zA-Z0-9-]+\.trycloudflare\.com')
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  GLOBAL STATE
@@ -162,10 +169,62 @@ def _shutdown() -> None:
     print("👋 Semua proses berhasil dihentikan.")
 
 
+def _start_ngrok(script_dir: str) -> str | None:
+    """Jalankan ngrok tunnel dan ambil URL publiknya dari API lokal 127.0.0.1:4040."""
+    ngrok_exe = shutil.which("ngrok")
+    if not ngrok_exe:
+        winget_ngrok = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            "Microsoft",
+            "WinGet",
+            "Links",
+            "ngrok.exe",
+        )
+        if os.path.isfile(winget_ngrok):
+            ngrok_exe = winget_ngrok
+    if not ngrok_exe:
+        return None
+
+    cmd = [ngrok_exe, "http"]
+    if NGROK_DOMAIN:
+        domain_host = (
+            NGROK_DOMAIN.replace("https://", "")
+            .replace("http://", "")
+            .strip("/")
+        )
+        cmd.append(f"--domain={domain_host}")
+    cmd.append("8000")
+
+    print(f"\n▶ Menjalankan ngrok tunnel ({' '.join(cmd[1:])}) ...")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=script_dir,
+    )
+    _procs.append(proc)
+
+    for _ in range(30):
+        if proc.poll() is not None:
+            return None
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for tunnel in data.get("tunnels", []):
+                    pub_url = tunnel.get("public_url", "")
+                    if pub_url.startswith("https://"):
+                        return pub_url
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  ENTRY POINT
 # ─────────────────────────────────────────────────────────────────────────────
 def main() -> None:
+    global _tunnel_url
     script_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(script_dir)
 
@@ -184,11 +243,20 @@ def main() -> None:
     _procs.append(uvicorn_proc)
     time.sleep(2)   # beri waktu server mulai
 
-    # 2. Jalankan Cloudflare Tunnel
-    if not os.path.isfile(CLOUDFLARED_EXE):
-        print(f"\n⚠️  cloudflared.exe tidak ditemukan di: {CLOUDFLARED_EXE}")
-        print("   Download dari https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
-        print("   Lalu letakkan di D:\\cloudflared\\cloudflared.exe\n")
+    # 2. Jalankan Tunnel Publik (Utamakan ngrok, fallback ke cloudflared)
+    ngrok_url = _start_ngrok(script_dir)
+    if ngrok_url:
+        _tunnel_url = ngrok_url
+        _url_found_event.set()
+        print(f"\n🌐 URL ngrok terdeteksi: {ngrok_url}")
+        threading.Thread(
+            target=_publish_url_to_mqtt,
+            args=(ngrok_url,),
+            daemon=True,
+        ).start()
+    elif not os.path.isfile(CLOUDFLARED_EXE):
+        print(f"\n⚠️  ngrok tidak ditemukan dan cloudflared.exe tidak ada di: {CLOUDFLARED_EXE}")
+        print("   Server hanya berjalan di jaringan WiFi lokal.\n")
     else:
         print(f"\n▶ Menjalankan Cloudflare Tunnel (cloudflared) ...")
         cf_proc = subprocess.Popen(

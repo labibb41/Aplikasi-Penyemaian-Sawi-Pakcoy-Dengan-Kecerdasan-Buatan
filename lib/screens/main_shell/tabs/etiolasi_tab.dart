@@ -9,9 +9,11 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/constants/app_colors.dart';
+import '../../../core/services/firebase/firebase_sync_service.dart';
 import '../../../core/services/mqtt/mqtt_service.dart';
 import '../../../core/utils/server_url_utils.dart';
 import '../../../core/utils/snackbar_utils.dart';
+import '../widgets/in_app_camera_screen.dart';
 
 class EtiolasiTab extends StatefulWidget {
   const EtiolasiTab({super.key});
@@ -31,13 +33,18 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
       ? 'http://localhost:8000'
       : normalizeServerUrl('192.168.100.9');
 
+  String _raspiCaptureUrl = 'auto';
+
   bool _isDiscoveringServer = false;
   bool _isServerOnline = false;
 
   StreamSubscription<String>? _serverUrlSub;
+  StreamSubscription<Map<String, dynamic>?>? _firestoreTopSub;
+  String? _lastFirestoreCapturedAt;
 
   // Sisi Atas (Top View)
   XFile? _topImage;
+  bool _isCapturingTopRaspi = false;
   bool _isAnalyzingTop = false;
   Map<String, String>? _topResult;
   String? _topAnnotatedImageBase64;
@@ -45,6 +52,7 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
 
   // Sisi Samping (Side View)
   XFile? _sideImage;
+  bool _isCapturingSideRaspi = false;
   bool _isAnalyzingSide = false;
   Map<String, String>? _sideResult;
   String? _sideAnnotatedImageBase64;
@@ -54,11 +62,41 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
   void initState() {
     super.initState();
     _initServerConnection();
+    _retrieveLostCameraImage();
+  }
+
+  /// Pulihkan hasil kamera jika Android sempat menutup Activity saat kamera dibuka.
+  Future<void> _retrieveLostCameraImage() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      final response = await _picker.retrieveLostData();
+      if (response.isEmpty || response.file == null) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final isTop = prefs.getBool('pending_camera_is_top') ?? true;
+      await prefs.remove('pending_camera_is_top');
+
+      if (!mounted) return;
+      setState(() {
+        if (isTop) {
+          _topImage = response.file;
+          _topResult = null;
+          _topAnnotatedImageBase64 = null;
+          _showTopAnnotated = true;
+        } else {
+          _sideImage = response.file;
+          _sideResult = null;
+        }
+      });
+    } catch (e) {
+      debugPrint('[Etiolasi] retrieveLostData error: $e');
+    }
   }
 
   Future<void> _initServerConnection() async {
     await _loadSavedServerUrl();
     _listenMqttServerUrl();
+    _listenFirestoreTopEtiolasi();
     // Jika MQTT sudah menerima URL sebelum tab ini dibuka, pakai langsung
     final mqttUrl = MqttService.instance.latestServerUrl;
     if (mqttUrl != null && mqttUrl.isNotEmpty) {
@@ -76,16 +114,95 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
   @override
   void dispose() {
     _serverUrlSub?.cancel();
+    _firestoreTopSub?.cancel();
     super.dispose();
   }
 
-  /// Muat URL server yang sudah disimpan sebelumnya dari SharedPreferences.
+  /// Dengarkan hasil auto-capture Sisi Atas terjadwal (08:00, 12:00, 15:00) dari Firestore.
+  void _listenFirestoreTopEtiolasi() {
+    _firestoreTopSub?.cancel();
+    _firestoreTopSub = FirebaseSyncService.instance
+        .watchLatestTopEtiolasi()
+        .listen((data) async {
+      if (!mounted || data == null) return;
+      final capturedAt = data['captured_at']?.toString();
+      if (capturedAt == null || capturedAt == _lastFirestoreCapturedAt) return;
+
+      // Jangan timpa foto manual yang belum dianalisis kecuali ini event baru saat tab terbuka
+      final isInitialSnapshot = _lastFirestoreCapturedAt == null;
+      _lastFirestoreCapturedAt = capturedAt;
+      if (isInitialSnapshot && _topImage != null) return;
+
+      final annotatedB64 = data['annotated_image'] as String?;
+      XFile? previewFile = _topImage;
+      if (annotatedB64 != null && annotatedB64.isNotEmpty) {
+        try {
+          final clean = annotatedB64.replaceFirst(
+            RegExp(r'data:image\/[a-z]+;base64,'),
+            '',
+          );
+          final bytes = base64Decode(clean);
+          if (kIsWeb) {
+            previewFile = XFile.fromData(
+              bytes,
+              name: 'raspi_scheduled_top.jpg',
+              mimeType: 'image/jpeg',
+            );
+          } else {
+            final f = File(
+              '${Directory.systemTemp.path}/raspi_sched_top_${DateTime.now().millisecondsSinceEpoch}.jpg',
+            );
+            await f.writeAsBytes(bytes, flush: true);
+            previewFile = XFile(f.path);
+          }
+        } catch (e) {
+          debugPrint('[Etiolasi] Gagal decode gambar Firestore: $e');
+        }
+      }
+
+      if (!mounted || previewFile == null) return;
+      final totalKotak = (data['total_kotak'] ?? 0) as num;
+      final bijiDeteksi = (data['biji_terdeteksi'] ?? 0) as num;
+      final kotakKosong = data['kotak_kosong'] ?? 0;
+      final dayaKecambah = data['daya_kecambah'] ?? 100.0;
+      final slot = data['schedule_slot']?.toString();
+
+      setState(() {
+        _topImage = previewFile;
+        _topAnnotatedImageBase64 = annotatedB64;
+        _showTopAnnotated = true;
+        _topResult = {
+          'status': data['status_keseluruhan']?.toString() ?? 'Normal',
+          'tipe_foto': slot != null
+              ? '${data['framing_type'] ?? 'Fleksibel'} (Jadwal $slot)'
+              : (data['framing_type']?.toString() ?? 'Fleksibel'),
+          'total_kotak': '$totalKotak Lubang',
+          'biji_terdeteksi': '$bijiDeteksi Biji ($dayaKecambah%)',
+          'kotak_kosong': '$kotakKosong Lubang',
+          'bibit_normal':
+              '${data['normal'] ?? 0} Bibit (${data['persentase_normal'] ?? 0}%)',
+          'etiolasi_ringan': '${data['etiolasi_ringan'] ?? 0} Bibit',
+          'etiolasi_berat': '${data['etiolasi_berat'] ?? 0} Bibit',
+          'catatan': data['rekomendasi']?.toString() ?? '',
+        };
+      });
+    });
+  }
+
+  /// Muat URL server & URL kamera Raspi yang sudah disimpan sebelumnya.
   Future<void> _loadSavedServerUrl() async {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getString('semaiku_server_url');
-    if (saved != null && saved.isNotEmpty && mounted) {
-      setState(() => _serverBaseUrl = saved);
-    }
+    final savedRaspi = prefs.getString('semaiku_raspi_capture_url');
+    if (!mounted) return;
+    setState(() {
+      if (saved != null && saved.isNotEmpty) {
+        _serverBaseUrl = saved;
+      }
+      if (savedRaspi != null && savedRaspi.isNotEmpty) {
+        _raspiCaptureUrl = savedRaspi;
+      }
+    });
   }
 
   /// Subscribe ke stream URL server dari MQTT (dikirim oleh start_all.py via Cloudflare Tunnel).
@@ -199,6 +316,7 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
             headers: {
               'User-Agent': 'SemaiKuApp/1.0',
               'Accept': 'application/json',
+              'ngrok-skip-browser-warning': 'true',
             },
           )
           .timeout(
@@ -313,12 +431,25 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
     required ImageSource source,
   }) async {
     try {
-      final XFile? picked = await _picker.pickImage(
-        source: source,
-        maxWidth: 1280,
-        maxHeight: 1280,
-        imageQuality: 88,
-      );
+      XFile? picked;
+      if (source == ImageSource.camera && !kIsWeb) {
+        picked = await Navigator.of(context).push<XFile>(
+          MaterialPageRoute(
+            builder: (_) => InAppCameraScreen(
+              title: isTop
+                  ? 'Kamera Sisi Atas (Top View)'
+                  : 'Kamera Sisi Samping (Side View)',
+            ),
+          ),
+        );
+      } else {
+        picked = await _picker.pickImage(
+          source: source,
+          maxWidth: 1280,
+          maxHeight: 1280,
+          imageQuality: 88,
+        );
+      }
 
       if (picked != null) {
         setState(() {
@@ -336,8 +467,9 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
         if (mounted) {
           showAppSnackBar(
             context,
-            'Foto ${isTop ? "Sisi Atas" : "Sisi Samping"} berhasil diambil',
+            'Foto ${isTop ? "Sisi Atas" : "Sisi Samping"} berhasil diambil, memproses analisis...',
           );
+          unawaited(isTop ? _analyzeTop() : _analyzeSide());
         }
       }
     } catch (e) {
@@ -347,8 +479,106 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
     }
   }
 
+  /// Mengambil citra JPEG terbaru dari Raspberry Pi Capture Node (via Server AI atau langsung).
+  Future<void> _captureFromRaspi({required bool isTop}) async {
+    if ((isTop && _isCapturingTopRaspi) || (!isTop && _isCapturingSideRaspi)) {
+      return;
+    }
+
+    setState(() {
+      if (isTop) {
+        _isCapturingTopRaspi = true;
+      } else {
+        _isCapturingSideRaspi = true;
+      }
+    });
+
+    try {
+      if (!_isServerOnline) {
+        await _autoDiscoverServer();
+      }
+
+      final raspiTarget = _raspiCaptureUrl.trim();
+      final Uri captureUri = _isServerOnline
+          ? Uri.parse(
+              '$_serverBaseUrl/api/raspi/capture?raspi_url=${Uri.encodeComponent(raspiTarget)}',
+            )
+          : Uri.parse(raspiTarget);
+
+      final response = await http
+          .get(
+            captureUri,
+            headers: const {
+              'User-Agent': 'SemaiKuApp/1.0',
+              'ngrok-skip-browser-warning': 'true',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+        throw Exception('HTTP ${response.statusCode}');
+      }
+
+      final XFile picked;
+      if (kIsWeb) {
+        picked = XFile.fromData(
+          response.bodyBytes,
+          name: 'raspi_${isTop ? 'top' : 'side'}.jpg',
+          mimeType: 'image/jpeg',
+        );
+      } else {
+        final tempFile = File(
+          '${Directory.systemTemp.path}/raspi_${isTop ? 'top' : 'side'}_${DateTime.now().millisecondsSinceEpoch}.jpg',
+        );
+        await tempFile.writeAsBytes(response.bodyBytes, flush: true);
+        picked = XFile(tempFile.path);
+      }
+
+      if (!mounted) return;
+      setState(() {
+        if (isTop) {
+          _topImage = picked;
+          _topResult = null;
+          _topAnnotatedImageBase64 = null;
+          _showTopAnnotated = true;
+        } else {
+          _sideImage = picked;
+          _sideResult = null;
+          _sideAnnotatedImageBase64 = null;
+          _showSideAnnotated = true;
+        }
+      });
+
+      showAppSnackBar(
+        context,
+        'Foto ${isTop ? "Sisi Atas" : "Sisi Samping"} diambil dari Raspi, memproses analisis...',
+      );
+      unawaited(isTop ? _analyzeTop() : _analyzeSide());
+    } catch (e) {
+      if (mounted) {
+        showAppSnackBar(
+          context,
+          'Gagal mengambil foto dari Kamera Raspi: $e',
+          icon: Icons.videocam_off_rounded,
+          iconColor: const Color(0xFFF87171),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          if (isTop) {
+            _isCapturingTopRaspi = false;
+          } else {
+            _isCapturingSideRaspi = false;
+          }
+        });
+      }
+    }
+  }
+
   void _showServerConfigDialog() {
     final ctrl = TextEditingController(text: displayServerInput(_serverBaseUrl));
+    final raspiCtrl = TextEditingController(text: _raspiCaptureUrl);
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -387,6 +617,27 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
               ),
               keyboardType: TextInputType.url,
             ),
+            const SizedBox(height: 12),
+            const Text(
+              'URL Kamera Raspberry Pi (Capture Node):',
+              style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: raspiCtrl,
+              decoration: InputDecoration(
+                hintText: 'auto (via MQTT) atau http://10.34.204.168:5000/capture',
+                hintStyle: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+              ),
+              keyboardType: TextInputType.url,
+            ),
             const SizedBox(height: 10),
             Row(
               children: [
@@ -413,17 +664,27 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
           FilledButton(
             onPressed: () async {
               final raw = ctrl.text.trim();
+              final rawRaspi = raspiCtrl.text.trim();
+              final prefs = await SharedPreferences.getInstance();
+              if (rawRaspi.isNotEmpty) {
+                await prefs.setString('semaiku_raspi_capture_url', rawRaspi);
+              }
               if (raw.isNotEmpty) {
                 final normalized = normalizeServerUrl(raw);
-                final prefs = await SharedPreferences.getInstance();
                 await prefs.setString('semaiku_server_url', normalized);
                 if (!ctx.mounted) return;
                 setState(() {
                   _serverBaseUrl = normalized;
+                  if (rawRaspi.isNotEmpty) {
+                    _raspiCaptureUrl = rawRaspi;
+                  }
                   _isServerOnline = false;
                 });
                 Navigator.pop(ctx);
                 _autoDiscoverServer(showFeedback: true);
+              } else if (rawRaspi.isNotEmpty && ctx.mounted) {
+                setState(() => _raspiCaptureUrl = rawRaspi);
+                Navigator.pop(ctx);
               }
             },
             style: FilledButton.styleFrom(
@@ -503,6 +764,42 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
     );
   }
 
+  void _showInvalidImageDialog(String title, String message) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: [
+            const Icon(Icons.warning_amber_rounded, color: Color(0xFFD97706)),
+            const SizedBox(width: 8),
+            Text(
+              title,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+            ),
+          ],
+        ),
+        content: Text(
+          message,
+          style: const TextStyle(fontSize: 12.5, height: 1.45),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            child: const Text('Foto Ulang'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _analyzeTop() async {
     if (_topImage == null) return;
 
@@ -524,9 +821,10 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
     try {
       final uri = Uri.parse('$_serverBaseUrl/api/predict/top');
       final request = http.MultipartRequest('POST', uri);
-      // Header wajib untuk Cloudflare Tunnel (mencegah challenge response)
+      // Header wajib untuk Cloudflare Tunnel / ngrok (mencegah challenge/warning HTML)
       request.headers['User-Agent'] = 'SemaiKuApp/1.0';
       request.headers['Accept'] = 'application/json';
+      request.headers['ngrok-skip-browser-warning'] = 'true';
 
       final bytes = await _topImage!.readAsBytes();
       request.files.add(
@@ -546,9 +844,24 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
-        final totalKotak = data['total_kotak'] ?? data['total_tanaman'] ?? 0;
+        final totalKotak = (data['total_kotak'] ?? data['total_tanaman'] ?? 0) as num;
         final bijiDeteksi =
-            data['biji_terdeteksi'] ?? data['total_tanaman'] ?? 0;
+            (data['biji_terdeteksi'] ?? data['total_tanaman'] ?? 0) as num;
+
+        if (totalKotak <= 0 && bijiDeteksi <= 0) {
+          setState(() {
+            _isAnalyzingTop = false;
+            _isServerOnline = true;
+            _topResult = null;
+            _topAnnotatedImageBase64 = null;
+          });
+          _showInvalidImageDialog(
+            'Gambar Tidak Valid',
+            'Tidak ada objek tray atau bibit yang terdeteksi pada foto Sisi Atas. Pastikan foto mengarah ke tray/bibit dengan pencahayaan yang cukup.',
+          );
+          return;
+        }
+
         final kotakKosong = data['kotak_kosong'] ?? 0;
         final dayaKecambah = data['daya_kecambah'] ?? 100.0;
 
@@ -621,6 +934,7 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
       final request = http.MultipartRequest('POST', uri);
       request.headers['User-Agent'] = 'SemaiKuApp/1.0';
       request.headers['Accept'] = 'application/json';
+      request.headers['ngrok-skip-browser-warning'] = 'true';
 
       final bytes = await _sideImage!.readAsBytes();
       request.files.add(
@@ -641,7 +955,22 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         final totalTanaman =
-            data['total_tanaman'] ?? data['biji_terdeteksi'] ?? 0;
+            (data['total_tanaman'] ?? data['biji_terdeteksi'] ?? 0) as num;
+
+        if (totalTanaman <= 0) {
+          setState(() {
+            _isAnalyzingSide = false;
+            _isServerOnline = true;
+            _sideResult = null;
+            _sideAnnotatedImageBase64 = null;
+          });
+          _showInvalidImageDialog(
+            'Gambar Tidak Valid',
+            'Tidak ada objek bibit tanaman yang terdeteksi pada foto Sisi Samping. Pastikan batang bibit terlihat jelas dan tidak buram.',
+          );
+          return;
+        }
+
         final avgHeight = data['tinggi_rata_rata'] ?? 0.0;
         final normalCnt = data['normal'] ?? 0;
         final ringanCnt = data['etiolasi_ringan'] ?? 0;
@@ -1162,6 +1491,8 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
     VoidCallback? onToggleAnnotated,
     required VoidCallback onTakePhoto,
     required VoidCallback onPickGallery,
+    required VoidCallback onCaptureRaspi,
+    bool isCapturingRaspi = false,
     required VoidCallback onAnalyze,
     required VoidCallback onRetake,
   }) {
@@ -1334,6 +1665,39 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
                       ),
                     ],
                   ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: isCapturingRaspi ? null : onCaptureRaspi,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.primary,
+                        side: BorderSide(
+                          color: AppColors.primary.withValues(alpha: 0.45),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                      ),
+                      icon: isCapturingRaspi
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.videocam_rounded, size: 17),
+                      label: Text(
+                        isCapturingRaspi
+                            ? 'Mengambil dari Raspi...'
+                            : 'Kamera Raspi',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             )
@@ -1357,38 +1721,87 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
                   Positioned(
                     top: 8,
                     right: 8,
-                    child: InkWell(
-                      onTap: onRetake,
-                      borderRadius: BorderRadius.circular(999),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.65),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        InkWell(
+                          onTap: isCapturingRaspi ? null : onCaptureRaspi,
                           borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.refresh_rounded,
-                              color: Colors.white,
-                              size: 14,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
                             ),
-                            SizedBox(width: 4),
-                            Text(
-                              'Foto Ulang',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                              ),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.88),
+                              borderRadius: BorderRadius.circular(999),
                             ),
-                          ],
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (isCapturingRaspi)
+                                  const SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                else
+                                  const Icon(
+                                    Icons.videocam_rounded,
+                                    color: Colors.white,
+                                    size: 14,
+                                  ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  isCapturingRaspi ? 'Mengambil...' : 'Raspi',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
+                        const SizedBox(width: 6),
+                        InkWell(
+                          onTap: onRetake,
+                          borderRadius: BorderRadius.circular(999),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.65),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.refresh_rounded,
+                                  color: Colors.white,
+                                  size: 14,
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Foto Ulang',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -1917,6 +2330,8 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
               _pickImage(isTop: true, source: ImageSource.camera),
           onPickGallery: () =>
               _pickImage(isTop: true, source: ImageSource.gallery),
+          onCaptureRaspi: () => _captureFromRaspi(isTop: true),
+          isCapturingRaspi: _isCapturingTopRaspi,
           onAnalyze: _analyzeTop,
           onRetake: () => _pickImage(isTop: true, source: ImageSource.camera),
         ),
@@ -1939,6 +2354,8 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
               _pickImage(isTop: false, source: ImageSource.camera),
           onPickGallery: () =>
               _pickImage(isTop: false, source: ImageSource.gallery),
+          onCaptureRaspi: () => _captureFromRaspi(isTop: false),
+          isCapturingRaspi: _isCapturingSideRaspi,
           onAnalyze: _analyzeSide,
           onRetake: () => _pickImage(isTop: false, source: ImageSource.camera),
         ),
