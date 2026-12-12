@@ -128,10 +128,11 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
       final capturedAt = data['captured_at']?.toString();
       if (capturedAt == null || capturedAt == _lastFirestoreCapturedAt) return;
 
-      // Jangan timpa foto manual yang belum dianalisis kecuali ini event baru saat tab terbuka
+      // Abaikan snapshot awal dari Firestore agar foto lama (hari/jadwal sebelumnya)
+      // tidak langsung muncul menempel saat baru membuka aplikasi.
       final isInitialSnapshot = _lastFirestoreCapturedAt == null;
       _lastFirestoreCapturedAt = capturedAt;
-      if (isInitialSnapshot && _topImage != null) return;
+      if (isInitialSnapshot) return;
 
       final annotatedB64 = data['annotated_image'] as String?;
       XFile? previewFile = _topImage;
@@ -166,6 +167,15 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
       final kotakKosong = data['kotak_kosong'] ?? 0;
       final dayaKecambah = data['daya_kecambah'] ?? 100.0;
       final slot = data['schedule_slot']?.toString();
+      String waktuLabel = '';
+      final parsedCap = DateTime.tryParse(capturedAt);
+      if (parsedCap != null) {
+        final d = parsedCap.day.toString().padLeft(2, '0');
+        final m = parsedCap.month.toString().padLeft(2, '0');
+        final hh = parsedCap.hour.toString().padLeft(2, '0');
+        final mm = parsedCap.minute.toString().padLeft(2, '0');
+        waktuLabel = ' • $d/$m $hh:$mm';
+      }
 
       setState(() {
         _topImage = previewFile;
@@ -174,8 +184,8 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
         _topResult = {
           'status': data['status_keseluruhan']?.toString() ?? 'Normal',
           'tipe_foto': slot != null
-              ? '${data['framing_type'] ?? 'Fleksibel'} (Jadwal $slot)'
-              : (data['framing_type']?.toString() ?? 'Fleksibel'),
+              ? '${data['framing_type'] ?? 'Fleksibel'} (Jadwal $slot$waktuLabel)'
+              : '${data['framing_type'] ?? 'Fleksibel'}$waktuLabel',
           'total_kotak': '$totalKotak Lubang',
           'biji_terdeteksi': '$bijiDeteksi Biji ($dayaKecambah%)',
           'kotak_kosong': '$kotakKosong Lubang',
@@ -499,11 +509,14 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
       }
 
       final raspiTarget = _raspiCaptureUrl.trim();
+      final ts = DateTime.now().millisecondsSinceEpoch;
       final Uri captureUri = _isServerOnline
           ? Uri.parse(
-              '$_serverBaseUrl/api/raspi/capture?raspi_url=${Uri.encodeComponent(raspiTarget)}',
+              '$_serverBaseUrl/api/raspi/capture?raspi_url=${Uri.encodeComponent(raspiTarget)}&_t=$ts',
             )
-          : Uri.parse(raspiTarget);
+          : Uri.parse(
+              raspiTarget.contains('?') ? '$raspiTarget&_t=$ts' : '$raspiTarget?_t=$ts',
+            );
 
       final response = await http
           .get(
@@ -511,6 +524,7 @@ class _EtiolasiTabState extends State<EtiolasiTab> {
             headers: const {
               'User-Agent': 'SemaiKuApp/1.0',
               'ngrok-skip-browser-warning': 'true',
+              'Cache-Control': 'no-cache',
             },
           )
           .timeout(const Duration(seconds: 15));

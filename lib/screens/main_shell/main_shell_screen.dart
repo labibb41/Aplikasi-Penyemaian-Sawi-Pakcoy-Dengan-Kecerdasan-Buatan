@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/constants/app_colors.dart';
+import '../../core/services/firebase/fcm_service.dart';
 import '../../core/services/firebase/firebase_sync_service.dart';
 import '../../core/services/mqtt/mqtt_service.dart';
 import '../../core/utils/date_formatter.dart';
@@ -45,6 +46,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
   bool? _lastNotifiedSprayer;
   bool? _lastNotifiedLamp1;
   bool? _lastNotifiedLamp2;
+  bool _hasInitialAlert = false;
 
 
 Future<void> _savePlants() async {
@@ -194,6 +196,7 @@ void initState() {
   _initMqtt();
   _loadSavedPlants();
   NotificationService.instance.init();
+  unawaited(FcmService.instance.init());
 }
 
   void _initMqtt() {
@@ -300,6 +303,45 @@ void initState() {
           );
         }
         _lastNotifiedLamp2 = on;
+      }
+
+      // Tangani alert langsung (mis. sprayer_on/off berdurasi singkat agar tidak terlewat)
+      final alertType = telemetry.alertType;
+      if (alertType != null && alertType.isNotEmpty) {
+        final tsRaw = telemetry.rawJson['timestamp'];
+        final tsSec = tsRaw is num ? tsRaw.toInt() : int.tryParse(tsRaw?.toString() ?? '');
+        final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final isFresh = tsSec == null || (nowSec - tsSec).abs() <= 90;
+
+        if (_hasInitialAlert && isFresh) {
+          if (alertType == 'sprayer_on' && _lastNotifiedSprayer != true) {
+            _lastNotifiedSprayer = true;
+            NotificationService.instance.show(
+              id: 2,
+              title: '$prefix: Sprayer Menyala',
+              body:
+                  '[$nowStr] Penyiraman sedang berlangsung. Kelembaban tanah: ${_lembabTanah.toInt()}%.',
+            );
+          } else if (alertType == 'sprayer_off' &&
+              _lastNotifiedSprayer != false) {
+            _lastNotifiedSprayer = false;
+            NotificationService.instance.show(
+              id: 2,
+              title: '$prefix: Sprayer Mati',
+              body: '[$nowStr] Penyiraman selesai dan sprayer dimatikan.',
+            );
+          } else if (alertType == 'fuzzy_fan_on' &&
+              _lastNotifiedKipas != true) {
+            _lastNotifiedKipas = true;
+            NotificationService.instance.show(
+              id: 1,
+              title: 'Fuzzy Logic: Kipas Menyala',
+              body:
+                  '[$nowStr] Kipas aktif mendinginkan inkubator. Suhu: ${_suhu.toStringAsFixed(1)}°C.',
+            );
+          }
+        }
+        _hasInitialAlert = true;
       }
 });
 

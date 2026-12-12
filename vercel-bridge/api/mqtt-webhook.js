@@ -26,13 +26,6 @@ function parsePayload(raw) {
 }
 
 function formatAlertNotification(payload) {
-  if (payload.title && (payload.message || payload.body)) {
-    return {
-      title: String(payload.title),
-      message: String(payload.message || payload.body),
-    };
-  }
-
   const type = String(payload.type || '').toLowerCase();
   const temp = payload.temperature != null ? `${payload.temperature}°C` : null;
   const hum = payload.humidity != null ? `${payload.humidity}%` : null;
@@ -44,6 +37,14 @@ function formatAlertNotification(payload) {
   if (hum) sensorParts.push(`Lembab: ${hum}`);
   if (soil) sensorParts.push(`Tanah: ${soil}`);
   const sensorInfo = sensorParts.length > 0 ? ` (${sensorParts.join(', ')})` : '';
+
+  if (payload.title && (payload.message || payload.body)) {
+    return {
+      title: String(payload.title),
+      message: String(payload.message || payload.body),
+      tag: resolveAlertTag(type || 'general'),
+    };
+  }
 
   const templates = {
     fuzzy_fan_on: [
@@ -88,12 +89,37 @@ function formatAlertNotification(payload) {
       'Peringatan: Suhu Rendah',
       `Suhu inkubator di bawah batas optimal.${sensorInfo}`,
     ],
+    humidity_low: [
+      'Peringatan: Kelembaban Rendah',
+      `Kelembaban udara inkubator di bawah batas optimal.${sensorInfo}`,
+    ],
+    soil_moisture_low: [
+      'Kelembaban Tanah Rendah',
+      `Tanah kering, aturan fuzzy merekomendasikan penyiraman.${sensorInfo}`,
+    ],
+    soil_sensor_fault: [
+      'Peringatan: Sensor Tanah Bermasalah',
+      `Sensor tanah tidak terbaca. Sprayer otomatis ditahan.${sensorInfo}`,
+    ],
+    soil_sensor_stuck: [
+      'Peringatan: Pompa Dikunci',
+      `Batas penyiraman berturut-turut tercapai tanpa kenaikan kelembaban.${sensorInfo}`,
+    ],
+    rtc_synced: [
+      'Sinkronisasi Waktu RTC',
+      'Waktu RTC inkubator berhasil disinkronkan.',
+    ],
   };
 
   if (templates[type]) {
+    const templateTitle = templates[type][0];
+    const templateMsg =
+      payload.message || payload.body
+        ? `${payload.message || payload.body}${sensorInfo}`
+        : templates[type][1];
     return {
-      title: templates[type][0],
-      message: templates[type][1],
+      title: templateTitle,
+      message: templateMsg,
       tag: resolveAlertTag(type),
     };
   }
@@ -128,7 +154,152 @@ function resolveAlertTag(type) {
   if (type.includes('lamp2')) return 'lamp2';
   if (type.includes('lamp')) return 'lamp';
   if (type.includes('temp')) return 'temp_alert';
+  if (type.includes('humidity')) return 'humidity_alert';
+  if (type.includes('soil')) return 'soil_alert';
   return type || 'general';
+}
+
+function hasRecentActuatorAlert(lastAlertAt, key, nowMs) {
+  if (!lastAlertAt || typeof lastAlertAt !== 'object') return false;
+  const keysToCheck =
+    key === 'fan'
+      ? ['fuzzy_fan_on', 'fuzzy_fan_off', 'fan_on', 'fan_off']
+      : key === 'sprayer'
+      ? [
+          'sprayer_on',
+          'sprayer_off',
+          'fuzzy_sprayer_on',
+          'fuzzy_sprayer_off',
+          'schedule_sprayer_on',
+          'schedule_sprayer_off',
+        ]
+      : [];
+  return keysToCheck.some((k) => {
+    const ts = Number(lastAlertAt[k] || 0);
+    return ts > 0 && nowMs - ts < 10 * 1000;
+  });
+}
+
+async function processStatusAndRelays(db, payload, options = {}) {
+  const docRef = db.collection('incubators').doc(INCUBATOR_ID);
+  const snap = await docRef.get();
+  const docData = snap.data() || {};
+  const prevRelays = docData.lastRelays || {};
+  const lastAlertAt = docData.lastAlertAt || {};
+  const nowMs = Date.now();
+  const docUpdate = {};
+
+  // 1. Cek status online/offline (mendukung JSON {online: true/false} dari ESP32 maupun string)
+  let statusText = '';
+  let onlineBool = null;
+  if (typeof payload.online === 'boolean') {
+    onlineBool = payload.online;
+    statusText = onlineBool ? 'online' : 'offline';
+  } else if (payload.raw || payload.status) {
+    statusText = String(payload.raw || payload.status).trim();
+    if (statusText) {
+      onlineBool = statusText.toLowerCase() === 'online';
+    }
+  } else if (options.assumeOnline) {
+    onlineBool = true;
+    statusText = 'online';
+  }
+
+  if (statusText) {
+    const prevStatus = docData.lastStatus;
+    if (prevStatus && prevStatus !== statusText) {
+      await sendFcmAndLog(
+        db,
+        'device_status',
+        'Status Perangkat',
+        `Perangkat ${INCUBATOR_ID} sekarang ${statusText}.`,
+        'device_status'
+      );
+    }
+    if (prevStatus !== statusText) {
+      docUpdate.lastStatus = statusText;
+    }
+  }
+
+  const lastSeenMs = docData.lastSeenAtMs || 0;
+  if (onlineBool === true) {
+    if (docData.isOnline !== true || nowMs - lastSeenMs > 5 * 60 * 1000) {
+      docUpdate.isOnline = true;
+      docUpdate.lastSeenAtMs = nowMs;
+      docUpdate.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+    }
+  } else if (onlineBool === false && docData.isOnline !== false) {
+    docUpdate.isOnline = false;
+    docUpdate.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+  }
+
+  // 2. Cek perubahan relay (ESP32 mengirim objek `relay` di topik `/status`)
+  const relayMap =
+    payload.relay && typeof payload.relay === 'object' ? payload.relay : payload;
+
+  const currentRelays = {
+    fan: parseBool(relayMap.fan),
+    sprayer: parseBool(relayMap.sprayer),
+    lamp: parseBool(relayMap.lamp),
+    lamp1: parseBool(relayMap.lamp1),
+    lamp2: parseBool(relayMap.lamp2),
+  };
+
+  const hasIndividualLamps =
+    currentRelays.lamp1 !== null || currentRelays.lamp2 !== null;
+
+  const modePrefix =
+    String(payload.mode || '').toLowerCase() === 'manual'
+      ? 'Manual'
+      : 'Fuzzy Logic';
+
+  const labels = {
+    fan: ['Kipas', 'kipas'],
+    sprayer: ['Sprayer', 'sprayer'],
+    lamp: ['Lampu', 'lampu'],
+    lamp1: ['Lampu 1', 'lampu 1'],
+    lamp2: ['Lampu 2', 'lampu 2'],
+  };
+
+  const updates = {};
+  let relaysChanged = false;
+  for (const [key, [cap, low]] of Object.entries(labels)) {
+    const val = currentRelays[key];
+    if (val === null) continue;
+    updates[key] = val;
+
+    // Hindari notifikasi ganda `lamp` jika `lamp1`/`lamp2` juga dilaporkan.
+    if (key === 'lamp' && hasIndividualLamps) {
+      if (prevRelays[key] !== val) relaysChanged = true;
+      continue;
+    }
+
+    const prev = prevRelays[key];
+    if (prev === undefined || prev === null) {
+      relaysChanged = true;
+    } else if (prev !== val) {
+      relaysChanged = true;
+      if (!hasRecentActuatorAlert(lastAlertAt, key, nowMs)) {
+        const statusTxt = val ? 'Menyala' : 'Mati';
+        await sendFcmAndLog(
+          db,
+          'actuator_change',
+          `${modePrefix}: ${cap} ${statusTxt}`,
+          `Status ${low} pada ${INCUBATOR_ID} berubah menjadi ${statusTxt.toLowerCase()}.`,
+          key
+        );
+      }
+    }
+  }
+
+  if (relaysChanged && Object.keys(updates).length > 0) {
+    docUpdate.lastRelays = updates;
+    docUpdate.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+  }
+
+  if (Object.keys(docUpdate).length > 0) {
+    await docRef.set(docUpdate, { merge: true });
+  }
 }
 
 module.exports = async (req, res) => {
@@ -175,28 +346,7 @@ module.exports = async (req, res) => {
     }
 
     if (topic.endsWith('/status')) {
-      const statusText = String(payload.raw || payload.status || '');
-      if (statusText) {
-        const docRef = db.collection('incubators').doc(INCUBATOR_ID);
-        const snap = await docRef.get();
-        const prevStatus = snap.data()?.lastStatus;
-        if (prevStatus && prevStatus !== statusText) {
-          await sendFcmAndLog(
-            db,
-            'device_status',
-            'Status Perangkat',
-            `Perangkat ${INCUBATOR_ID} sekarang ${statusText}.`
-          );
-        }
-        await docRef.set(
-          {
-            lastStatus: statusText,
-            isOnline: statusText.toLowerCase() === 'online',
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
+      await processStatusAndRelays(db, payload);
       return res.status(200).json({ ok: true, handled: 'status' });
     }
 
@@ -204,75 +354,8 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ok: true, skipped: 'command' });
     }
 
-    // Default: perlakukan sebagai telemetry dan cek perubahan relay.
-    const relayMap =
-      payload.relay && typeof payload.relay === 'object' ? payload.relay : payload;
-
-    const currentRelays = {
-      fan: parseBool(relayMap.fan),
-      sprayer: parseBool(relayMap.sprayer),
-      lamp: parseBool(relayMap.lamp),
-      lamp1: parseBool(relayMap.lamp1),
-      lamp2: parseBool(relayMap.lamp2),
-    };
-
-    const docRef = db.collection('incubators').doc(INCUBATOR_ID);
-    const snap = await docRef.get();
-    const docData = snap.data() || {};
-    const prevRelays = docData.lastRelays || {};
-    const nowMs = Date.now();
-    const lastSeenMs = docData.lastSeenAtMs || 0;
-    const shouldRefreshOnline =
-      docData.isOnline !== true || nowMs - lastSeenMs > 5 * 60 * 1000;
-    const modePrefix =
-      String(payload.mode || '').toLowerCase() === 'manual'
-        ? 'Manual'
-        : 'Fuzzy Logic';
-
-    const labels = {
-      fan: ['Kipas', 'kipas'],
-      sprayer: ['Sprayer', 'sprayer'],
-      lamp: ['Lampu', 'lampu'],
-      lamp1: ['Lampu 1', 'lampu 1'],
-      lamp2: ['Lampu 2', 'lampu 2'],
-    };
-
-    const updates = {};
-    let relaysChanged = false;
-    for (const [key, [cap, low]] of Object.entries(labels)) {
-      const val = currentRelays[key];
-      if (val === null) continue;
-      updates[key] = val;
-
-      const prev = prevRelays[key];
-      if (prev === undefined || prev === null) {
-        relaysChanged = true;
-      } else if (prev !== val) {
-        relaysChanged = true;
-        const statusTxt = val ? 'Menyala' : 'Mati';
-        await sendFcmAndLog(
-          db,
-          'actuator_change',
-          `${modePrefix}: ${cap} ${statusTxt}`,
-          `Status ${low} pada ${INCUBATOR_ID} berubah menjadi ${statusTxt.toLowerCase()}.`,
-          key
-        );
-      }
-    }
-
-    const docUpdate = {};
-    if (relaysChanged && Object.keys(updates).length > 0) {
-      docUpdate.lastRelays = updates;
-    }
-    if (shouldRefreshOnline) {
-      docUpdate.isOnline = true;
-      docUpdate.lastSeenAtMs = nowMs;
-      docUpdate.updatedAt = admin.firestore.FieldValue.serverTimestamp();
-    }
-    if (Object.keys(docUpdate).length > 0) {
-      await docRef.set(docUpdate, { merge: true });
-    }
-
+    // Default: perlakukan sebagai telemetry (update status online + cek relay jika ada).
+    await processStatusAndRelays(db, payload, { assumeOnline: true });
     return res.status(200).json({ ok: true, handled: 'telemetry' });
   } catch (err) {
     console.error('[Webhook Error]', err);

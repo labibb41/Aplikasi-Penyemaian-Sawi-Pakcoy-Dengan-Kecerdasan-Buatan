@@ -243,6 +243,16 @@ def main() -> None:
     _procs.append(uvicorn_proc)
     time.sleep(2)   # beri waktu server mulai
 
+    # 1b. Jalankan FCM Bridge (untuk notifikasi background saat app HP ditutup) jika tersedia
+    bridge_script = os.path.join(os.path.dirname(script_dir), "bridge", "mqtt_fcm_bridge.py")
+    bridge_sa = os.path.join(os.path.dirname(script_dir), "bridge", "service-account.json")
+    if os.path.isfile(bridge_script) and os.path.isfile(bridge_sa):
+        print("\n▶ Menjalankan MQTT -> FCM Notification Bridge ...")
+        bridge_proc = subprocess.Popen([sys.executable, bridge_script], cwd=os.path.dirname(bridge_script))
+        _procs.append(bridge_proc)
+    elif os.path.isfile(bridge_script):
+        print("\nℹ️  FCM Bridge dilewati (bridge/service-account.json belum ada; notifikasi hanya aktif saat app dibuka).")
+
     # 2. Jalankan Tunnel Publik (Utamakan ngrok, fallback ke cloudflared)
     ngrok_url = _start_ngrok(script_dir)
     if ngrok_url:

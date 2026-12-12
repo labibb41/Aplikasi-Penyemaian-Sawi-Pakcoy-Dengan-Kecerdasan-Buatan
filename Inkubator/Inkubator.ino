@@ -297,6 +297,7 @@ int sprayerRunDuration = 0;
 unsigned long sprayerStart          = 0;
 unsigned long lastSprayerAutoMs     = 0;  // cooldown sprayer otomatis
 String        lastSprayerTriggerMinute = "";
+String        lastResetReasonStr    = "UNKNOWN";
 
 // ── Proteksi Penyiraman Berulang (Fail-safe Sensor Tanah Rusak / Kering Palsu) ──
 // Proteksi Fail-Safe Sensor Tanah (Tanpa batasan slot waktu):
@@ -641,6 +642,7 @@ void processSerialCommand(String cmd) {
       cmd.equalsIgnoreCase("PLANT")  || cmd.equalsIgnoreCase("PLANT?") ||
       cmd.equalsIgnoreCase("CONFIG") || cmd.equalsIgnoreCase("CONFIG?")) {
     Serial.println("\n==================== STATUS SISTEM & TANAMAN ====================");
+    Serial.printf("Reset Reason Terakhir : %s\n", lastResetReasonStr.c_str());
     Serial.printf("Mode Operasi          : %s\n", mode.c_str());
     Serial.printf("Tanaman Aktif (NVS)   : %s (ID: %s)\n", activePlantName.c_str(), activePlantId.c_str());
     Serial.printf("Suhu Optimal Maks     : %.1f °C\n", plantMaxTemp);
@@ -882,8 +884,12 @@ void sendDataToTft() {
   int   wf = (WiFi.status() == WL_CONNECTED) ? 1 : 0;
   String jam  = lcdTimeNow();
   String plt  = activePlantName.length() > 0 ? activePlantName : "Pakcoy";
+  plt.replace(",", " ");
+  if (plt.length() > 19) plt = plt.substring(0, 19);
   String fase = buildPhaseBadge();
+  fase.replace(",", " ");
   if (fase.length() == 0) fase = "-";
+  if (fase.length() > 11) fase = fase.substring(0, 11);
 
   Serial2.printf("DATA,%.1f,%.1f,%d,%d,%d,%d,%d,%d,%s,%d,%s,%s\n",
                  s, ku, kt, lx, md, kp, sp, lp, jam.c_str(), wf, plt.c_str(), fase.c_str());
@@ -1902,10 +1908,29 @@ void connectMqtt() {
 #endif
 }
 
+const char* resetReasonLabel(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON:   return "POWERON (listrik/USB baru dicolok)";
+    case ESP_RST_EXT:       return "EXT (tombol EN/Reset eksternal)";
+    case ESP_RST_SW:        return "SW (ESP.restart / software)";
+    case ESP_RST_PANIC:     return "PANIC (crash / exception / EMI)";
+    case ESP_RST_INT_WDT:   return "INT_WDT (interrupt watchdog)";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT (task watchdog)";
+    case ESP_RST_WDT:       return "WDT (watchdog lain)";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT (tegangan drop / power tidak kuat)";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
 /* ================= SETUP ================= */
 void setup() {
   Serial.begin(115200);
+  esp_reset_reason_t rr = esp_reset_reason();
+  lastResetReasonStr = String(resetReasonLabel(rr)) + " (code=" + String((int)rr) + ")";
   Serial.println("\n[BOOT] ESP32 INKUBATOR PAKCOY v2 (Fuzzy 9-Rules + RTC + Lux)");
+  Serial.printf("[BOOT] Reset reason: %s\n", lastResetReasonStr.c_str());
   Serial.println("[CMD] Untuk set jam di Serial Monitor, ketik: 15:25:00 atau 2026-10-21 15:25:00 lalu tekan Enter");
   Serial.println("[CMD] Ketik STATUS atau PLANT? untuk cek tanaman yang disimpan");
 
@@ -1913,8 +1938,22 @@ void setup() {
   setenv("TZ", "WIB-7", 1);
   tzset();
 
+#if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t twdt_config = {
+    .timeout_ms = WDT_TIMEOUT_S * 1000,
+    .idle_core_mask = 0,
+    .trigger_panic = true,
+  };
+  if (esp_task_wdt_init(&twdt_config) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_reconfigure(&twdt_config);
+  }
+  if (esp_task_wdt_status(NULL) != ESP_OK) {
+    esp_task_wdt_add(NULL);
+  }
+#else
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   esp_task_wdt_add(NULL);
+#endif
 
   String prefix  = "buncop/"+String(MQTT_AREA)+"/"+String(MQTT_DEVICE_ID);
   topicTelemetry = prefix+"/telemetry";

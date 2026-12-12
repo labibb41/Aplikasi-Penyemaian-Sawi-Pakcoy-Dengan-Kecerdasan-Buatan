@@ -21,6 +21,7 @@ matplotlib.use("Agg")
 import gradio as gr
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
+import tensorflow as tf
 from tensorflow.keras.models import load_model
 from ultralytics import YOLO
 
@@ -33,9 +34,9 @@ YOLO_WEIGHTS = os.path.join(BASE_DIR, "exp_pakcoy_yolo26_seg_v4", "weights", "be
 
 # DAFTAR 3 MODEL MOBILENETV2 TERBAIK & TERBARU
 MOBILENET_MODELS = {
-    "MobileNetV2 Optimasi (Terbaru)": os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt.h5"),
-    "MobileNetV2 Murni (Terbaru)":    os.path.join(BASE_DIR, "mobilenetv2_pakcoy_murni.h5"),
-    "MobileNetV2 Augmented":          os.path.join(BASE_DIR, "mobilenetv2_pakcoy_augmented.h5"),
+    "MobileNetV2 Optimasi (Terbaru)": os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt (1).h5"),
+    "MobileNetV2 Optimasi (Lama)":    os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt.h5"),
+    "MobileNetV2 Murni":              os.path.join(BASE_DIR, "mobilenetv2_pakcoy_murni.h5"),
 }
 
 CLASS_NAMES   = ["empty", "etiolasi_berat", "etiolasi_ringan", "normal"]
@@ -494,9 +495,9 @@ with gr.Blocks(title="🌿 Deteksi Pakcoy", css=css, theme=gr.themes.Soft()) as 
             out_status  = gr.Markdown("*Belum ada deteksi*")
 
     with gr.Row():
-        out_v1 = gr.Markdown(label="MobileNetV2 Optimasi")
-        out_v2 = gr.Markdown(label="MobileNetV2 Murni")
-        out_v3 = gr.Markdown(label="MobileNetV2 Augmented")
+        out_v1 = gr.Markdown(label="MobileNetV2 Optimasi (Terbaru)")
+        out_v2 = gr.Markdown(label="MobileNetV2 Optimasi (Lama)")
+        out_v3 = gr.Markdown(label="MobileNetV2 Murni")
 
     out_crops = gr.Plot(label="🔍 Detail Crop Tiap Tanaman")
 

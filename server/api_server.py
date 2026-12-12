@@ -67,9 +67,19 @@ start_discovery_beacon(http_port=8000, udp_port=8888)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 YOLO_WEIGHTS = os.path.join(BASE_DIR, "exp_pakcoy_yolo26_seg_v4", "weights", "best.pt")
-YOLO_SAMPING_WEIGHTS = os.path.join(BASE_DIR, "exp_pakcoy_samping_yolo26_seg_v1", "weights", "best.pt")
+
+YOLO_SAMPING_CANDIDATES = [
+    os.path.join(BASE_DIR, "best_samping_v2.pt"),
+    os.path.join(BASE_DIR, "exp_pakcoy_samping_yolo26_seg_v2", "weights", "best.pt"),
+    os.path.join(BASE_DIR, "exp_pakcoy_samping_yolo26_seg_v1", "weights", "best.pt"),
+]
+YOLO_SAMPING_WEIGHTS = next(
+    (p for p in YOLO_SAMPING_CANDIDATES if os.path.exists(p)),
+    YOLO_SAMPING_CANDIDATES[0],
+)
 
 MOBILENET_CANDIDATES = [
+    os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt (1).h5"),
     os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt.h5"),
     os.path.join(BASE_DIR, "mobilenetv2_pakcoy_murni.h5"),
     os.path.join(BASE_DIR, "mobilenetv2_pakcoy_augmented.h5"),
@@ -87,9 +97,9 @@ print("✅ YOLO Atas Model Loaded!")
 
 yolo_samping_model = None
 if os.path.exists(YOLO_SAMPING_WEIGHTS):
-    print("⏳ Memuat model YOLO Pandangan Samping...")
+    print(f"⏳ Memuat model YOLO Pandangan Samping ({os.path.basename(YOLO_SAMPING_WEIGHTS)})...")
     yolo_samping_model = YOLO(YOLO_SAMPING_WEIGHTS)
-    print("✅ YOLO Samping Model Loaded!")
+    print(f"✅ YOLO Samping Model Loaded: {os.path.basename(YOLO_SAMPING_WEIGHTS)}!")
 else:
     print(f"⚠️ Model Samping tidak ditemukan di: {YOLO_SAMPING_WEIGHTS}")
 
@@ -277,7 +287,7 @@ def health_check():
         "status": "online",
         "app": "SemaiKu AI Server",
         "model_yolo_top": "exp_pakcoy_yolo26_seg_v4",
-        "model_yolo_side": "exp_pakcoy_samping_yolo26_seg_v1" if yolo_samping_model else None,
+        "model_yolo_side": os.path.basename(YOLO_SAMPING_WEIGHTS) if yolo_samping_model else None,
         "model_mobilenet": os.path.basename(MOB_WEIGHTS) if MOB_WEIGHTS else None,
         "mode": "flexible_framing (Full Tray, Partial, or Close-Up)",
         "supports": ["top_view", "side_view"]
@@ -536,7 +546,7 @@ def _run_side_inference(contents: bytes, tray_width_cm: float) -> dict:
     h_img, w_img = img_bgr.shape[:2]
 
     # Inferensi YOLO Samping
-    results_yolo = yolo_samping_model(img_bgr, conf=0.45, imgsz=640, verbose=False)[0]
+    results_yolo = yolo_samping_model(img_bgr, conf=0.30, imgsz=640, verbose=False)[0]
     boxes = results_yolo.boxes
     masks = results_yolo.masks
 
@@ -552,7 +562,8 @@ def _run_side_inference(contents: bytes, tray_width_cm: float) -> dict:
             mask_poly = masks.xy[i] if masks is not None else None
 
             if "tray" in cls_name.lower():
-                tray_box = xyxy
+                if tray_box is None or (xyxy[2] - xyxy[0]) > (tray_box[2] - tray_box[0]):
+                    tray_box = xyxy
             elif "batang" in cls_name.lower():
                 tanaman_list.append({
                     "box": xyxy,
@@ -767,7 +778,10 @@ def _fetch_raspi_image(raspi_url: str) -> bytes:
     parsed = urllib.parse.urlparse(raspi_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(status_code=400, detail="raspi_url tidak valid (harus diawali http:// atau https://)")
-    req = urllib.request.Request(raspi_url, headers={"User-Agent": "SemaiKuServer/1.0"})
+    req = urllib.request.Request(
+        raspi_url,
+        headers={"User-Agent": "SemaiKuServer/1.0", "Cache-Control": "no-cache"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status != 200:

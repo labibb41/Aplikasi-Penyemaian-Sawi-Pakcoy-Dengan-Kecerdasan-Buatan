@@ -28,6 +28,7 @@ class IncubatorTelemetry {
   final bool? lamp2Relay;
   final String? mode;
   final String? activePlant;
+  final String? alertType;
   final DateTime receivedAt;
   final Map<String, dynamic> rawJson;
 
@@ -43,6 +44,7 @@ class IncubatorTelemetry {
     this.lamp2Relay,
     this.mode,
     this.activePlant,
+    this.alertType,
     required this.receivedAt,
     required this.rawJson,
   });
@@ -91,6 +93,7 @@ class IncubatorTelemetry {
       mode: json['mode']?.toString(),
       activePlant: json['active_plant']?.toString() ??
           json['active_plant_name']?.toString(),
+      alertType: json['type']?.toString(),
       receivedAt: DateTime.now(),
       rawJson: json,
     );

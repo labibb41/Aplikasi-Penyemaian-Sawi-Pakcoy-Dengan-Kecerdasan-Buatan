@@ -26,7 +26,9 @@ async function sendFcmAndLog(db, alertType, title, body, tag) {
       priority: 'high',
       collapseKey: notifTag,
       notification: {
+        channelId: 'semaiku_actuator_channel',
         tag: notifTag,
+        sound: 'default',
       },
     },
   };

@@ -34,9 +34,10 @@ YOLO_WEIGHTS = os.path.join(BASE_DIR, "exp_pakcoy_yolo26_seg_v4", "weights", "be
 
 # DAFTAR MODEL KLASIFIKASI (3 Model MobileNetV2 Terbaik & Terbaru)
 MOBILENET_MODELS = {
-    "Optimasi (Terbaru)": os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt.h5"),
-    "Murni (Terbaru)":    os.path.join(BASE_DIR, "mobilenetv2_pakcoy_murni.h5"),
-    "Augmented":          os.path.join(BASE_DIR, "mobilenetv2_pakcoy_augmented.h5"),
+    "Optimasi Baru": os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt (1).h5"),
+    "Optimasi Lama": os.path.join(BASE_DIR, "mobilenetv2_pakcoy_opt.h5"),
+    "Murni":         os.path.join(BASE_DIR, "mobilenetv2_pakcoy_murni.h5"),
+    "Augmented":     os.path.join(BASE_DIR, "mobilenetv2_pakcoy_augmented.h5"),
 }
 
 CLASS_NAMES = ["etiolasi_berat", "etiolasi_ringan", "normal"]
@@ -81,6 +82,7 @@ yolo_model = YOLO(YOLO_WEIGHTS)
 print("   ✅ YOLO berhasil dimuat! Kelas YOLO:", yolo_model.names, flush=True)
 
 print("\n⏳ [2/2] Loading Model Klasifikasi MobileNetV2...", flush=True)
+import tensorflow as tf
 from tensorflow.keras.models import load_model
 
 class CustomDense(tf.keras.layers.Dense):

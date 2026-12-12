@@ -21,13 +21,22 @@ class FcmService {
   static final FcmService instance = FcmService._();
 
   bool _initialized = false;
+  Future<void>? _initFuture;
   StreamSubscription<String>? _tokenRefreshSub;
   StreamSubscription<RemoteMessage>? _foregroundSub;
 
-  Future<void> init() async {
-    if (_initialized || !FirebaseSyncService.instance.isReady) return;
+  Future<void> init() {
+    if (_initialized || !FirebaseSyncService.instance.isReady) {
+      return Future.value();
+    }
+    return _initFuture ??= _performInit();
+  }
 
+  Future<void> _performInit() async {
     try {
+      // Pastikan channel notifikasi high-importance sudah dibuat di Android sejak awal.
+      await NotificationService.instance.init(requestPermission: false);
+
       final messaging = FirebaseMessaging.instance;
       final settings = await messaging.requestPermission(
         alert: true,
@@ -51,9 +60,9 @@ class FcmService {
         await _saveToken(token);
       }
 
-      _tokenRefreshSub = messaging.onTokenRefresh.listen(_saveToken);
+      _tokenRefreshSub ??= messaging.onTokenRefresh.listen(_saveToken);
 
-      _foregroundSub = FirebaseMessaging.onMessage.listen((message) {
+      _foregroundSub ??= FirebaseMessaging.onMessage.listen((message) {
         final title =
             message.notification?.title ?? message.data['title']?.toString();
         final body =
@@ -74,6 +83,10 @@ class FcmService {
       debugPrint('[FCM] Siap menerima push notification');
     } catch (e) {
       debugPrint('[FCM] Gagal inisialisasi: $e');
+    } finally {
+      if (!_initialized) {
+        _initFuture = null;
+      }
     }
   }
 
