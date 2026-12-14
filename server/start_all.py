@@ -57,6 +57,7 @@ _CF_URL_RE = re.compile(r'https://(?!api\.)[a-zA-Z0-9-]+\.trycloudflare\.com')
 _procs: list[subprocess.Popen] = []
 _tunnel_url: str | None = None
 _url_found_event = threading.Event()
+_shutdown_called = False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -155,17 +156,28 @@ def _stream_cloudflared(proc: subprocess.Popen) -> None:
 #  SHUTDOWN BERSIH
 # ─────────────────────────────────────────────────────────────────────────────
 def _shutdown() -> None:
+    global _shutdown_called
+    if _shutdown_called:
+        return
+    _shutdown_called = True
     print("\n\n🛑 Menghentikan semua proses...")
     for proc in _procs:
+        if proc.poll() is not None:
+            continue
         try:
             proc.terminate()
         except Exception:
             pass
     for proc in _procs:
+        if proc.poll() is not None:
+            continue
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            try:
+                proc.kill()
+            except Exception:
+                pass
     print("👋 Semua proses berhasil dihentikan.")
 
 
@@ -232,72 +244,80 @@ def main() -> None:
     print("  🌿 SemaiKu AI Server Launcher (FastAPI + Cloudflare Tunnel)")
     print("=" * 65)
 
-    # 1. Jalankan Uvicorn / FastAPI
-    print("\n▶ Menjalankan FastAPI (Uvicorn) di http://0.0.0.0:8000 ...")
-    uvicorn_proc = subprocess.Popen(
-        UVICORN_CMD,
-        cwd=script_dir,
-        stdout=None,   # tampil langsung di terminal
-        stderr=None,
-    )
-    _procs.append(uvicorn_proc)
-    time.sleep(2)   # beri waktu server mulai
-
-    # 1b. Jalankan FCM Bridge (untuk notifikasi background saat app HP ditutup) jika tersedia
-    bridge_script = os.path.join(os.path.dirname(script_dir), "bridge", "mqtt_fcm_bridge.py")
-    bridge_sa = os.path.join(os.path.dirname(script_dir), "bridge", "service-account.json")
-    if os.path.isfile(bridge_script) and os.path.isfile(bridge_sa):
-        print("\n▶ Menjalankan MQTT -> FCM Notification Bridge ...")
-        bridge_proc = subprocess.Popen([sys.executable, bridge_script], cwd=os.path.dirname(bridge_script))
-        _procs.append(bridge_proc)
-    elif os.path.isfile(bridge_script):
-        print("\nℹ️  FCM Bridge dilewati (bridge/service-account.json belum ada; notifikasi hanya aktif saat app dibuka).")
-
-    # 2. Jalankan Tunnel Publik (Utamakan ngrok, fallback ke cloudflared)
-    ngrok_url = _start_ngrok(script_dir)
-    if ngrok_url:
-        _tunnel_url = ngrok_url
-        _url_found_event.set()
-        print(f"\n🌐 URL ngrok terdeteksi: {ngrok_url}")
-        threading.Thread(
-            target=_publish_url_to_mqtt,
-            args=(ngrok_url,),
-            daemon=True,
-        ).start()
-    elif not os.path.isfile(CLOUDFLARED_EXE):
-        print(f"\n⚠️  ngrok tidak ditemukan dan cloudflared.exe tidak ada di: {CLOUDFLARED_EXE}")
-        print("   Server hanya berjalan di jaringan WiFi lokal.\n")
-    else:
-        print(f"\n▶ Menjalankan Cloudflare Tunnel (cloudflared) ...")
-        cf_proc = subprocess.Popen(
-            [CLOUDFLARED_EXE, "tunnel", "--url", "http://127.0.0.1:8000"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=script_dir,
-        )
-        _procs.append(cf_proc)
-        _stream_cloudflared(cf_proc)
-
-        print("⏳ Menunggu URL Cloudflare Tunnel...")
-        _url_found_event.wait(timeout=60)
-
-        if _tunnel_url is None:
-            print("⚠️  URL Cloudflare tidak terdeteksi dalam 60 detik. Periksa log cloudflared di atas.")
-
-    print("\n" + "-" * 65)
-    print("  Server berjalan. Tekan Ctrl+C untuk berhenti.")
-    print("-" * 65 + "\n")
-
     try:
+        # 1. Jalankan Uvicorn / FastAPI
+        print("\n▶ Menjalankan FastAPI (Uvicorn) di http://0.0.0.0:8000 ...")
+        uvicorn_proc = subprocess.Popen(
+            UVICORN_CMD,
+            cwd=script_dir,
+            stdout=None,   # tampil langsung di terminal
+            stderr=None,
+        )
+        _procs.append(uvicorn_proc)
+        time.sleep(2)   # beri waktu server mulai
+
+        # 1b. Jalankan FCM Bridge (untuk notifikasi background saat app HP ditutup) jika tersedia
+        bridge_script = os.path.join(os.path.dirname(script_dir), "bridge", "mqtt_fcm_bridge.py")
+        bridge_sa = os.path.join(os.path.dirname(script_dir), "bridge", "service-account.json")
+        if os.path.isfile(bridge_script) and os.path.isfile(bridge_sa):
+            print("\n▶ Menjalankan MQTT -> FCM Notification Bridge ...")
+            bridge_proc = subprocess.Popen([sys.executable, bridge_script], cwd=os.path.dirname(bridge_script))
+            _procs.append(bridge_proc)
+        elif os.path.isfile(bridge_script):
+            print("\nℹ️  FCM Bridge dilewati (bridge/service-account.json belum ada; notifikasi hanya aktif saat app dibuka).")
+
+        # 2. Jalankan Tunnel Publik (Utamakan ngrok, fallback ke cloudflared)
+        ngrok_url = _start_ngrok(script_dir)
+        if ngrok_url:
+            _tunnel_url = ngrok_url
+            _url_found_event.set()
+            print(f"\n🌐 URL ngrok terdeteksi: {ngrok_url}")
+            threading.Thread(
+                target=_publish_url_to_mqtt,
+                args=(ngrok_url,),
+                daemon=True,
+            ).start()
+        elif not os.path.isfile(CLOUDFLARED_EXE):
+            print(f"\n⚠️  ngrok tidak ditemukan dan cloudflared.exe tidak ada di: {CLOUDFLARED_EXE}")
+            print("   Server hanya berjalan di jaringan WiFi lokal.\n")
+        else:
+            print(f"\n▶ Menjalankan Cloudflare Tunnel (cloudflared) ...")
+            cf_proc = subprocess.Popen(
+                [CLOUDFLARED_EXE, "tunnel", "--url", "http://127.0.0.1:8000"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=script_dir,
+            )
+            _procs.append(cf_proc)
+            _stream_cloudflared(cf_proc)
+
+            print("⏳ Menunggu URL Cloudflare Tunnel...")
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline:
+                if _url_found_event.wait(timeout=0.25):
+                    break
+                if cf_proc.poll() is not None:
+                    print("⚠️  Proses cloudflared berhenti sebelum tunnel terbentuk.")
+                    break
+
+            if _tunnel_url is None:
+                print("⚠️  URL Cloudflare tidak terdeteksi. Periksa koneksi/log cloudflared di atas.")
+
+        print("\n" + "-" * 65)
+        print("  Server berjalan. Tekan Ctrl+C untuk berhenti.")
+        print("-" * 65 + "\n")
+
         # Tunggu sampai Ctrl+C
         while True:
-            time.sleep(1)
-            # Restart otomatis jika uvicorn mati
+            time.sleep(0.5)
+            # Restart otomatis jika uvicorn mati secara tak terduga
             if uvicorn_proc.poll() is not None:
                 print("⚠️  Uvicorn berhenti. Restart...")
                 uvicorn_proc = subprocess.Popen(UVICORN_CMD, cwd=script_dir)
                 _procs[0] = uvicorn_proc
     except KeyboardInterrupt:
+        pass
+    finally:
         _shutdown()
 
 
