@@ -165,28 +165,7 @@ def classify_crop_physiological(crop_bgr: np.ndarray,
     - Batang pucat/putih tanpa klorofil -> ETIOLASI
     - Hijau cukup + model p_normal >= 0.20 -> NORMAL
     """
-    # 1. Analisis Ukuran & Proporsi (Menjulang / Merebah)
-    is_menjulang = False
-    is_merebah = False
-    if bbox is not None:
-        bw = max(1, bbox[2] - bbox[0])
-        bh = max(1, bbox[3] - bbox[1])
-        aspect = max(bw, bh) / max(1, min(bw, bh))
-
-        if kotak_box is not None:
-            kw = max(1, kotak_box[2] - kotak_box[0])
-            kh = max(1, kotak_box[3] - kotak_box[1])
-            if bw >= 1.05 * kw:
-                is_merebah = True
-            elif bh >= 1.05 * kh:
-                is_menjulang = True
-
-        if aspect >= 1.50 and bh >= 50:
-            is_menjulang = True
-        elif aspect >= 1.50 and bw >= 45:
-            is_merebah = True
-
-    # 2. Analisis Warna (Batang Hijau vs Putih Pucat Kutilang)
+    # 1. Analisis Warna (Batang Hijau vs Putih Pucat Kutilang)
     green_ratio = 0.0
     has_green = False
     is_pale = False
@@ -197,9 +176,34 @@ def classify_crop_physiological(crop_bgr: np.ndarray,
         has_green = green_ratio >= 0.10
         is_pale = float(np.mean(cv2.inRange(hsv_c, (0, 0, 165), (180, 45, 255)) > 0)) >= 0.08
 
+    # 2. Analisis Ukuran & Proporsi (Menjulang / Merebah)
+    # Catatan: Pada bibit sehat umur 9-14 HSS, kanopi daun sejati wajar melebar
+    # melebihi sekat lubang tray (1,05x), sehingga overflow tray hanya dianggap
+    # rebah/menjulang apabila rasio bentuk memanjang ekstrem atau klorosis/pucat.
+    is_menjulang = False
+    is_merebah = False
+    if bbox is not None:
+        bw = max(1, bbox[2] - bbox[0])
+        bh = max(1, bbox[3] - bbox[1])
+        aspect = max(bw, bh) / max(1, min(bw, bh))
+        healthy_rosette = (green_ratio >= 0.25) and (not is_pale) and (aspect < 1.85)
+
+        if kotak_box is not None and not healthy_rosette:
+            kw = max(1, kotak_box[2] - kotak_box[0])
+            kh = max(1, kotak_box[3] - kotak_box[1])
+            if bw >= 1.05 * kw:
+                is_merebah = True
+            elif bh >= 1.05 * kh:
+                is_menjulang = True
+
+        if aspect >= 1.85 and bh >= 50:
+            is_menjulang = True
+        elif aspect >= 1.85 and bw >= 45:
+            is_merebah = True
+
     # 3. KEPUTUSAN KELAS FISIOLOGIS
-    # A. HIJAU DOMINAN (>= 35%) + TIDAK REBAH/MENJULANG -> PASTI NORMAL
-    if green_ratio >= 0.35 and not is_merebah and not is_menjulang:
+    # A. HIJAU DOMINAN (>= 28%) + TIDAK REBAH/MENJULANG -> NORMAL
+    if green_ratio >= 0.28 and not is_merebah and not is_menjulang:
         return "normal", max(p_normal, 0.80)
 
     # B. JIKA SUDAH MEREBAH -> ETIOLASI BERAT
